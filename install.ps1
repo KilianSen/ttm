@@ -1,6 +1,8 @@
 # Install TTM on Windows:  irm https://github.com/KilianSen/ttm/releases/latest/download/install.ps1 | iex
 # (to also trust a folder tree:  & ([scriptblock]::Create((irm <url>))) --trust C:\code )
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads in PS 5.1 very slow
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $repo = if ($env:TTM_REPO) { $env:TTM_REPO } else { "KilianSen/ttm" }
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
 $name = "ttm-windows-$arch.exe"
@@ -10,9 +12,13 @@ New-Item -ItemType Directory $tmp | Out-Null
 try {
   $exe = Join-Path $tmp "ttm.exe"
   Invoke-WebRequest "$base/$name" -OutFile $exe -UseBasicParsing
-  $sums = (Invoke-WebRequest "$base/SHA256SUMS" -UseBasicParsing).Content
-  $want = ($sums -split "`n" | Where-Object { $_ -match " $([regex]::Escape($name))$" }) -split " " | Select-Object -First 1
+  # Save to a file: GitHub serves it as octet-stream, which Windows PowerShell 5.1 returns as raw bytes
+  $sumsFile = Join-Path $tmp "SHA256SUMS"
+  Invoke-WebRequest "$base/SHA256SUMS" -OutFile $sumsFile -UseBasicParsing
+  $line = Get-Content $sumsFile | Where-Object { $_ -match "\s\*?$([regex]::Escape($name))\s*$" } | Select-Object -First 1
+  if (-not $line) { throw "SHA256SUMS has no entry for $name" }
+  $want = ($line.Trim() -split "\s+")[0].ToLower()
   $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-  if ($want -ne $got) { throw "checksum mismatch" }
+  if ($want -ne $got) { throw "checksum mismatch for $name (expected $want, got $got)" }
   & $exe install @args
 } finally { Remove-Item -Recurse -Force $tmp }
