@@ -85,6 +85,15 @@ func trustedBy(dir string) string {
 // This is exactly what answering "yes" to Claude's trust prompt in that folder records.
 // Only ever called on the user's explicit request (--trust / `ttm trust`).
 func trustDir(dir string) error {
+	l, err := waitLock(filepath.Join(configDir(), ".claude-json.lock"), 15*time.Second)
+	if err != nil {
+		return err
+	}
+	defer l.Unlock()
+	target := claudeJSONPath()
+	if r, err := filepath.EvalSymlinks(target); err == nil {
+		target = r // keep a symlinked ~/.claude.json a symlink: write where it points
+	}
 	for attempt := 0; attempt < 5; attempt++ {
 		d, err := readClaudeJSON()
 		if err != nil {
@@ -105,7 +114,7 @@ func trustDir(dir string) error {
 		if err != nil || len(b) < 2 {
 			return fmt.Errorf("refusing to rewrite %s: %v", claudeJSONPath(), err)
 		}
-		if err := writeFileAtomic(claudeJSONPath(), b, 0o600); err != nil {
+		if err := writeFileAtomic(target, b, 0o600); err != nil {
 			if attempt < 4 {
 				time.Sleep(200 * time.Millisecond) // Windows: file briefly locked by claude
 				continue
@@ -160,7 +169,9 @@ type Transcript struct {
 
 var projRe = regexp.MustCompile(`[^a-zA-Z0-9]`)
 
-func transcriptsFor(dir string) []Transcript {
+// transcriptsFor lists saved conversations for dir, newest first. Titles are
+// read only for the newest `titles` of them (reading means scanning the file).
+func transcriptsFor(dir string, titles int) []Transcript {
 	pdir := transcriptDir(dir)
 	ents, _ := os.ReadDir(pdir)
 	var out []Transcript
@@ -172,15 +183,16 @@ func transcriptsFor(dir string) []Transcript {
 		if err != nil {
 			continue
 		}
-		t := Transcript{ID: strings.TrimSuffix(e.Name(), ".jsonl"), Modified: info.ModTime()}
-		t.Title = transcriptTitle(filepath.Join(pdir, e.Name()))
-		out = append(out, t)
+		out = append(out, Transcript{ID: strings.TrimSuffix(e.Name(), ".jsonl"), Modified: info.ModTime()})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Modified.After(out[j].Modified) })
+	for i := 0; i < len(out) && i < titles; i++ {
+		out[i].Title = transcriptTitle(filepath.Join(pdir, out[i].ID+".jsonl"))
+	}
 	return out
 }
 
-// transcriptTitle: a custom/AI title if present, else the first user message.
+// transcriptTitle: the latest custom/AI title if present, else the first user message.
 func transcriptTitle(path string) string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -188,19 +200,27 @@ func transcriptTitle(path string) string {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 16<<20)
-	first := ""
-	for i := 0; sc.Scan() && i < 2000; i++ {
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	first, title := "", ""
+	for i := 0; sc.Scan() && i < 5000; i++ {
+		line := sc.Bytes()
+		isTitle := bytes.Contains(line, []byte(`"custom-title"`)) || bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"type":"summary"`))
+		isUser := first == "" && bytes.Contains(line, []byte(`"type":"user"`))
+		if !isTitle && !isUser {
+			continue // cheap pre-filter: most lines are neither
+		}
 		var m map[string]any
-		if json.Unmarshal(sc.Bytes(), &m) != nil {
+		if json.Unmarshal(line, &m) != nil {
 			continue
 		}
-		for _, k := range []string{"customTitle", "aiTitle", "summary"} {
-			if s, ok := m[k].(string); ok && s != "" && (m["type"] == "custom-title" || m["type"] == "ai-title" || m["type"] == "summary") {
-				return oneLine(s)
+		if isTitle {
+			for _, k := range []string{"customTitle", "aiTitle", "summary"} {
+				if v, ok := m[k].(string); ok && v != "" {
+					title = v // keep going: later titles replace earlier ones
+				}
 			}
 		}
-		if first == "" && m["type"] == "user" {
+		if isUser && m["type"] == "user" {
 			if msg, ok := m["message"].(map[string]any); ok {
 				switch c := msg["content"].(type) {
 				case string:
@@ -215,6 +235,9 @@ func transcriptTitle(path string) string {
 				}
 			}
 		}
+	}
+	if title != "" {
+		return oneLine(title)
 	}
 	return oneLine(first)
 }

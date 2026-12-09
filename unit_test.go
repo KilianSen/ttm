@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -180,9 +182,28 @@ func TestBackoff(t *testing.T) {
 	}
 }
 
-func TestCappedLogConcurrent(t *testing.T) {
+func TestCappedLogRotates(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "x.log")
 	l, err := openCappedLog(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("x"), 1<<20)
+	for i := 0; i < 7; i++ { // 7 MiB > 5 MiB cap
+		if _, err := l.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.Close()
+	cur, _ := os.Stat(p)
+	old, err := os.Stat(p + ".1")
+	if err != nil || cur.Size() > maxLogBytes || old.Size() == 0 {
+		t.Fatalf("no rotation: cur=%v old=%v err=%v", cur.Size(), old, err)
+	}
+}
+
+func TestCappedLogConcurrentClose(t *testing.T) {
+	l, err := openCappedLog(filepath.Join(t.TempDir(), "x.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,13 +213,15 @@ func TestCappedLogConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 30; j++ { // 8*30*64KiB = 15 MiB: forces rotations
-				l.Write(chunk)
+			for j := 0; j < 30; j++ {
+				l.Write(chunk) // may fail once closed; must not race or panic
 			}
 		}()
 	}
-	go l.Close() // closing while writers run must not race or panic
+	closed := make(chan struct{})
+	go func() { l.Close(); close(closed) }()
 	wg.Wait()
+	<-closed
 	if _, err := l.Write([]byte("late")); err == nil {
 		t.Fatal("write after close succeeded")
 	}
@@ -330,5 +353,125 @@ func TestDiscoverReturns(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("discover did not return")
+	}
+}
+
+func TestPrereleaseVersions(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"v0.7.0", "0.7.0-rc.1", true}, {"0.7.0-rc.2", "0.7.0-rc.1", true}, {"0.7.0-rc.10", "0.7.0-rc.9", true},
+		{"0.7.0-rc.1", "0.7.0", false}, {"0.7.0+build5", "0.7.0", false}, {"0.7.0-beta", "0.7.0-alpha", true},
+		{"1.-1.0", "0.0.1", false}, {"01.0.0", "0.0.1", false},
+	} {
+		if got := newer(c.a, c.b); got != c.want {
+			t.Errorf("newer(%q,%q)=%v want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+func TestParseSums(t *testing.T) {
+	sum, ver := parseSums([]byte("# version 0.7.0\nabc  ttm-linux-amd64\ndef *ttm-windows-amd64.exe\n"), "ttm-windows-amd64.exe")
+	if sum != "def" || ver != "0.7.0" {
+		t.Fatalf("got %q %q", sum, ver)
+	}
+	if _, ver := parseSums([]byte("abc  ttm-linux-amd64\n"), "ttm-linux-amd64"); ver != "" {
+		t.Fatal("unsigned-version file must report no version")
+	}
+}
+
+// The keys built into the binary must be the ones in release.pub (which CI
+// verifies every release signature against).
+func TestEmbeddedReleaseKeysMatchReleasePub(t *testing.T) {
+	b, err := os.ReadFile("release.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := map[string]string{}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(l); len(f) == 2 {
+			pub[f[0]] = f[1]
+		}
+	}
+	if pub["ed25519"] != releaseKeyEd25519 || pub["mldsa65"] != releaseKeyMLDSA65 || releaseKeyEd25519 == "" {
+		t.Fatal("release_keys.go does not match release.pub")
+	}
+}
+
+// tools/sign output must verify with the updater's verification code.
+func TestSignToolRoundTrip(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs go")
+	}
+	dir := t.TempDir()
+	seed := filepath.Join(dir, "seed")
+	out, err := exec.Command("go", "run", "./tools/sign", "keygen", seed).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec.Command("go", "run", "./tools/sign", "keygen", seed).Run() == nil {
+		t.Fatal("keygen overwrote an existing key file")
+	}
+	pub := map[string]string{}
+	for _, l := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(l); len(f) == 2 {
+			pub[f[0]] = f[1]
+		}
+	}
+	sums := filepath.Join(dir, "SHA256SUMS")
+	os.WriteFile(sums, []byte("# version 1.2.3\nabc  ttm-linux-amd64\n"), 0o644)
+	sb, _ := os.ReadFile(seed)
+	cmd := exec.Command("go", "run", "./tools/sign", "sign", sums)
+	cmd.Env = append(os.Environ(), "TTM_SIGNING_SEED="+string(sb))
+	if o, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	msg, _ := os.ReadFile(sums)
+	sig, _ := os.ReadFile(sums + ".sig")
+	if err := verifyReleaseWith(pub["ed25519"], pub["mldsa65"], msg, sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailLimiterPerIP(t *testing.T) {
+	var l failLimiter
+	a := &http.Request{RemoteAddr: "10.0.0.1:5"}
+	for i := 0; i < 25; i++ {
+		l.fail(a)
+	}
+	if l.allow("10.0.0.1") {
+		t.Fatal("noisy address not limited")
+	}
+	if !l.allow("10.0.0.2") {
+		t.Fatal("other addresses must not be limited")
+	}
+}
+
+func TestCappedBuf(t *testing.T) {
+	var b cappedBuf
+	b.Write(bytes.Repeat([]byte("x"), 900<<10))
+	n, _ := b.Write(bytes.Repeat([]byte("y"), 300<<10))
+	if n != 300<<10 || len(b.b) != 1<<20 || !b.over {
+		t.Fatalf("len=%d over=%v", len(b.b), b.over)
+	}
+}
+
+func TestAdoptParsing(t *testing.T) {
+	for args, ok := range map[string]bool{
+		"/home/u/.local/bin/claude rc":                   true,
+		"claude remote-control --spawn worktree":         true,
+		"node /usr/lib/node_modules/@x/claude/cli.js rc": true,
+		"claude --continue":                              false,
+		"claude mcp serve rc":                            false,
+		"vim rc":                                         false,
+	} {
+		if isServerArgs(args) != ok {
+			t.Errorf("isServerArgs(%q) != %v", args, ok)
+		}
+	}
+	f := strings.Fields("claude rc --spawn=worktree --capacity 4")
+	if flagValue(f, "--spawn") != "worktree" || flagValue(f, "--capacity") != "4" || flagValue(f, "--x") != "" {
+		t.Fatal("flagValue")
 	}
 }

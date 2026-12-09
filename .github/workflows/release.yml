@@ -44,19 +44,23 @@ jobs:
         run: |
           set -e
           V="${GITHUB_REF_NAME#v}"
+          echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "bad tag $GITHUB_REF_NAME"; exit 1; }
           mkdir -p dist
           for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             os=${t%/*}; arch=${t#*/}; ext=""; [ "$os" = windows ] && ext=".exe"
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w -X main.version=$V" -o "dist/ttm-$os-$arch$ext" .
           done
           cp install.sh install.ps1 dist/
-          (cd dist && sha256sum ttm-* > SHA256SUMS)
+          # the signed file names its version, so an old signed release can't pose as a new one
+          (cd dist && { echo "# version $V"; sha256sum ttm-*; } > SHA256SUMS)
       - name: Sign SHA256SUMS (ed25519 + ML-DSA-65)
         env:
           TTM_SIGNING_SEED: ${{ secrets.TTM_SIGNING_SEED }}
         run: |
           test -n "$TTM_SIGNING_SEED" || { echo "TTM_SIGNING_SEED secret missing"; exit 1; }
           go run ./tools/sign sign dist/SHA256SUMS
+          # must verify against the public keys clients have built in
+          go run ./tools/sign verify dist/SHA256SUMS release.pub
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}

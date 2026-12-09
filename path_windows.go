@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -73,5 +74,6 @@ func addToUserPath(dir string) error {
 	env, _ := windows.UTF16PtrFromString("Environment")
 	user32 := windows.NewLazySystemDLL("user32.dll")
 	user32.NewProc("SendMessageTimeoutW").Call(0xffff, 0x001A, 0, uintptr(unsafe.Pointer(env)), 0x0002, 5000, 0)
+	runtime.KeepAlive(env)
 	return nil
 }

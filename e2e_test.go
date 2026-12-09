@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,13 +55,28 @@ func TestE2EPeers(t *testing.T) {
 			case <-done:
 			case <-time.After(15 * time.Second):
 				c.Process.Kill()
+				<-done // Windows can't delete the temp dir while the exe runs
 			}
 		})
 	}
-	a, b, g := mk("alpha", 47911), mk("beta", 47912), mk("gamma", 47913)
+	pa, pb, pg := freePort(t), freePort(t), freePort(t)
+	a, b, g := mk("alpha", pa), mk("beta", pb), mk("gamma", pg)
+	addrA := fmt.Sprintf("127.0.0.1:%d", pa)
 	startDaemon(a)
 	startDaemon(b)
-	time.Sleep(time.Second)
+	for _, n := range []node{a, b} { // wait until each daemon is up
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			out, _ := run(n, "ls")
+			if !strings.Contains(out, "daemon not running") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("daemon in %s did not start", n.home)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 
 	codeRe := regexp.MustCompile(`[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}`)
 	out, err := run(a, "pair", "--accept")
@@ -68,16 +84,23 @@ func TestE2EPeers(t *testing.T) {
 	if err != nil || code == "" {
 		t.Fatalf("pair --accept: %v\n%s", err, out)
 	}
-	// a wrong code is rejected and uses the code up
-	if out, err := run(g, "pair", "127.0.0.1:47911", "AAAA-BBBB-CCCC"); err == nil || !strings.Contains(out, "wrong pairing code") {
-		t.Fatalf("wrong code accepted? %v\n%s", err, out)
+	// wrong codes are rejected; after 5 the code is used up
+	for i := 1; i <= maxPairAttempts; i++ {
+		out, err := run(g, "pair", addrA, "AAAA-BBBB-CCCC")
+		if err == nil || !strings.Contains(out, "wrong pairing code") {
+			t.Fatalf("wrong code %d accepted? %v\n%s", i, err, out)
+		}
 	}
-	if out, err := run(b, "pair", "127.0.0.1:47911", code); err == nil {
+	if out, err := run(b, "pair", addrA, code); err == nil {
 		t.Fatalf("a used-up code still worked:\n%s", out)
 	}
-	out, _ = run(a, "pair", "--accept")
+	out, err = run(a, "pair", "--accept")
 	code = codeRe.FindString(out)
-	if out, err := run(b, "pair", "127.0.0.1:47911", code); err != nil || !strings.Contains(out, "X25519MLKEM768") {
+	if err != nil || code == "" {
+		t.Fatalf("pair --accept: %v\n%s", err, out)
+	}
+	run(g, "pair", addrA, "AAAA-BBBB-CCCC") // one stray wrong guess doesn't burn the code
+	if out, err := run(b, "pair", addrA, code); err != nil || !strings.Contains(out, "X25519MLKEM768") {
 		t.Fatalf("pairing failed: %v\n%s", err, out)
 	}
 	if out, err := run(b, "@alpha", "version"); err != nil || !strings.HasPrefix(out, "ttm ") {
@@ -97,15 +120,27 @@ func TestE2EPeers(t *testing.T) {
 	// an unpaired computer that copies beta's peer entry is refused (no keys)
 	bcfg, _ := os.ReadFile(filepath.Join(b.home, "config.json"))
 	gcfg := strings.Replace(string(bcfg), `"prefix": "beta"`, `"prefix": "gamma"`, 1)
-	os.WriteFile(filepath.Join(g.home, "config.json"), []byte(gcfg), 0o600)
+	if err := os.WriteFile(filepath.Join(g.home, "config.json"), []byte(gcfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := run(g, "@alpha", "version"); err == nil {
 		t.Fatalf("impostor accepted:\n%s", out)
 	}
 	// unpairing takes effect immediately
-	if _, err := run(a, "unpair", "beta"); err != nil {
-		t.Fatal(err)
+	if out, err := run(a, "unpair", "beta"); err != nil {
+		t.Fatalf("unpair: %v\n%s", err, out)
 	}
 	if out, err := run(b, "@alpha", "version"); err == nil || !strings.Contains(out, "not paired") {
 		t.Fatalf("still accepted after unpair: %v\n%s", err, out)
 	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
 }

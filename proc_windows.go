@@ -51,7 +51,7 @@ func procStop(pid int, grace time.Duration) {
 		return
 	}
 	if quiet(exec.Command("taskkill", "/PID", strconv.Itoa(pid))).Run() != nil {
-		grace = min(grace, 3*time.Second) // a windowless process can't take the polite request
+		grace = 0 // a windowless process can't take the polite request: go straight to force
 	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {

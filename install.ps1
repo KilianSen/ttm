@@ -6,7 +6,7 @@ $ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads in
 $repo = if ($env:TTM_REPO) { $env:TTM_REPO } else { "KilianSen/ttm" }
 # a 32-bit PowerShell on 64-bit Windows reports x86; the real architecture is in PROCESSOR_ARCHITEW6432
 $procArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-$arch = if ($procArch -eq "ARM64") { "arm64" } else { "amd64" }
+$arch = switch ($procArch) { "ARM64" { "arm64" } "AMD64" { "amd64" } default { throw "unsupported architecture $procArch (TTM needs 64-bit Windows)" } }
 $name = "ttm-windows-$arch.exe"
 $base = "https://github.com/$repo/releases/latest/download"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ttm-" + [guid]::NewGuid())

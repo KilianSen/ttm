@@ -3,9 +3,10 @@
 set -eu
 REPO="${TTM_REPO:-KilianSen/ttm}"
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case "$os" in linux|darwin) ;; *) echo "unsupported OS $os (on Windows use install.ps1)" >&2; exit 1 ;; esac
 case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; arm64|aarch64) arch=arm64 ;; *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;; esac
 name="ttm-$os-$arch"
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM
 base="https://github.com/$REPO/releases/latest/download"
 curl -fsSL "$base/$name" -o "$tmp/ttm"
 curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"

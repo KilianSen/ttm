@@ -210,7 +210,8 @@ func cmdInstall(args []string) error {
 	}
 	fmt.Println("✓ installed", bin)
 
-	defer lockConfigCmd()()
+	unlock := lockConfigCmd() // released right after saving, not across service setup
+	defer unlock()
 	cfg, err := loadConfig()
 	if _, statErr := os.Stat(configPath()); os.IsNotExist(statErr) {
 		cfg = &Config{}
@@ -247,6 +248,7 @@ func cmdInstall(args []string) error {
 	if err := saveConfig(cfg); err != nil {
 		return err
 	}
+	unlock()
 	fmt.Println("✓ config", configPath(), "(prefix:", cfg.Prefix+")")
 	fmt.Println("✓ control session", controlDir(), "→ appears in the app as", cfg.displayName(cfg.host("ttm")))
 
@@ -609,7 +611,7 @@ func cmdSessions(args []string) error {
 	if err != nil {
 		return err
 	}
-	ts := transcriptsFor(dir)
+	ts := transcriptsFor(dir, 20)
 	if len(ts) == 0 {
 		fmt.Println("no saved conversations for", dir)
 		return nil
@@ -639,7 +641,7 @@ func cmdResume(args []string) error {
 	if err != nil {
 		return err
 	}
-	ts := transcriptsFor(dir)
+	ts := transcriptsFor(dir, 0) // ids only: no need to read titles
 	if len(ts) == 0 {
 		return fmt.Errorf("no saved conversations for %s", dir)
 	}
@@ -665,6 +667,9 @@ func cmdResume(args []string) error {
 		n = base + "-" + id[:min(8, len(id))]
 	}
 	n = sanitizeName(n)
+	if reservedName(n) {
+		return fmt.Errorf("%q is a reserved name (use --as)", n)
+	}
 	if cfg.host(n) != nil {
 		return fmt.Errorf("host %q already exists (use --as)", n)
 	}
@@ -716,7 +721,7 @@ func cmdDoctor() error {
 	json.Unmarshal(out, &auth)
 	ok(auth.LoggedIn && auth.AuthMethod == "claude.ai", fmt.Sprintf("claude login: logged in=%v, method=%s (remote control needs claude.ai)", auth.LoggedIn, auth.AuthMethod))
 	pid := daemonPID()
-	ok(pid != 0, fmt.Sprintf("daemon (pid %d)", pid))
+	ok(pid != 0, map[bool]string{true: fmt.Sprintf("daemon (pid %d)", pid), false: "daemon"}[pid > 0])
 	if rel, err := latestRelease(cfg.repo()); err != nil {
 		ok(false, "update check: "+err.Error())
 	} else {

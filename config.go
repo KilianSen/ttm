@@ -192,7 +192,7 @@ func loadState() *State {
 }
 
 func absDir(p string) (string, error) {
-	if strings.HasPrefix(p, "~") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) { // not ~user
 		h, _ := os.UserHomeDir()
 		p = filepath.Join(h, p[1:])
 	}

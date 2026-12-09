@@ -288,9 +288,12 @@ func verifyConn(pk *mldsa.PublicKey, role string, cs tls.ConnectionState, sigB64
 func pairStatePath() string { return filepath.Join(stateDir(), "pairing.json") }
 
 type pairState struct {
-	Code    string    `json:"code"`
-	Expires time.Time `json:"expires"`
+	Code     string    `json:"code"`
+	Expires  time.Time `json:"expires"`
+	Attempts int       `json:"attempts,omitempty"`
 }
+
+const maxPairAttempts = 5
 
 func newPairCode() string {
 	b := make([]byte, 8)
@@ -318,24 +321,49 @@ func pairMAC(code, role string, keys ...[]byte) []byte {
 // ---- server (runs inside the daemon) ----
 
 type netServer struct {
-	port   int
-	id     *identity
-	srv    *http.Server
-	mdns   *zeroconf.Server
-	mu     sync.Mutex // serializes pairing
-	unauth failLimiter
-	execs  chan struct{} // limits concurrent remote commands
-	hjMu   sync.Mutex
-	hj     map[net.Conn]bool // hijacked attach streams, closed with the server
+	port     int
+	id       *identity
+	srv      *http.Server
+	mdns     *zeroconf.Server
+	mu       sync.Mutex // serializes pairing
+	unauth   failLimiter
+	execs    chan struct{} // limits concurrent remote commands
+	hjMu     sync.Mutex
+	hj       map[net.Conn]string // hijacked attach streams -> peer key
+	hjClosed bool
 }
 
-func (ns *netServer) trackHijack(c net.Conn, on bool) {
+const maxAttachStreams = 16
+
+// trackHijack registers a live attach stream for peerKey. It returns false (and
+// the caller must drop the stream) once the server is closing or too many are open.
+func (ns *netServer) trackHijack(c net.Conn, peerKey string) bool {
 	ns.hjMu.Lock()
 	defer ns.hjMu.Unlock()
-	if on {
-		ns.hj[c] = true
-	} else {
-		delete(ns.hj, c)
+	if ns.hjClosed || len(ns.hj) >= maxAttachStreams {
+		return false
+	}
+	ns.hj[c] = peerKey
+	return true
+}
+
+func (ns *netServer) untrackHijack(c net.Conn) {
+	ns.hjMu.Lock()
+	delete(ns.hj, c)
+	ns.hjMu.Unlock()
+}
+
+// pruneUnpaired ends attach streams of computers that are no longer paired.
+func (ns *netServer) pruneUnpaired(cfg *Config) {
+	ns.hjMu.Lock()
+	defer ns.hjMu.Unlock()
+	for c, key := range ns.hj {
+		k, _ := base64.StdEncoding.DecodeString(key)
+		if cfg.peerByKey(k) == nil {
+			log.Printf("net: closing attach stream of an unpaired computer")
+			c.Close()
+			delete(ns.hj, c)
+		}
 	}
 }
 
@@ -360,7 +388,7 @@ func startNet(cfg *Config) (*netServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	ns := &netServer{port: cfg.port(), id: id, execs: make(chan struct{}, 4), hj: map[net.Conn]bool{}}
+	ns := &netServer{port: cfg.port(), id: id, execs: make(chan struct{}, 4), hj: map[net.Conn]string{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/exec", ns.pq(ns.handleExec))
 	mux.HandleFunc("/v1/pair", ns.pq(ns.handlePair))
@@ -394,12 +422,15 @@ func (ns *netServer) Close() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ns.srv.Shutdown(ctx)
 	ns.hjMu.Lock()
+	ns.hjClosed = true
 	for c := range ns.hj {
 		c.Close() // `ttm net off` must also end live attach streams
 	}
 	ns.hjMu.Unlock()
+	if ns.srv.Shutdown(ctx) != nil {
+		ns.srv.Close() // force-close what didn't finish in time
+	}
 }
 
 // pq: the handshake must have used a post-quantum key exchange, and requests
@@ -414,7 +445,7 @@ func (ns *netServer) pq(h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "POST only", 405)
 			return
 		}
-		if !ns.unauth.allow() {
+		if !ns.unauth.allow(remoteIP(r)) && !isPairedConn(r) {
 			http.Error(w, "too many failed requests, try again shortly", 429)
 			return
 		}
@@ -435,26 +466,38 @@ func (ns *netServer) sign(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// failLimiter: at most 30 unauthenticated failures per 10 seconds, server-wide.
+// failLimiter: at most 20 failed requests per source IP per 10 seconds. Paired
+// computers are exempt, so a stranger on the network can't lock them out.
 type failLimiter struct {
 	mu    sync.Mutex
 	start time.Time
-	n     int
+	n     map[string]int
 }
 
-func (l *failLimiter) allow() bool {
+func remoteIP(r *http.Request) string {
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return h
+}
+
+func (l *failLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Since(l.start) > 10*time.Second {
-		l.start, l.n = time.Now(), 0
+	if time.Since(l.start) > 10*time.Second || l.n == nil || len(l.n) > 4096 {
+		l.start, l.n = time.Now(), map[string]int{}
 	}
-	return l.n < 30
+	return l.n[ip] < 20
 }
 
-func (l *failLimiter) fail() {
+func (l *failLimiter) fail(r *http.Request) {
 	l.mu.Lock()
-	l.n++
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	if l.n == nil {
+		l.start, l.n = time.Now(), map[string]int{}
+	}
+	l.n[remoteIP(r)]++
 }
 
 // authPeer: classical (pinned ed25519 TLS key) AND post-quantum (ML-DSA signature).
@@ -479,6 +522,11 @@ func authPeer(r *http.Request) (*Config, *Peer, error) {
 
 var errNotPaired = errors.New("not paired with this computer")
 
+func isPairedConn(r *http.Request) bool {
+	cfg, err := loadConfig()
+	return err == nil && r.TLS != nil && cfg.peerByKey(peerEd(*r.TLS)) != nil
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -494,7 +542,7 @@ type helloResp struct {
 func (ns *netServer) handleHello(w http.ResponseWriter, r *http.Request) {
 	cfg, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail()
+		ns.unauth.fail(r)
 		writeJSON(w, 403, helloResp{Error: err.Error()})
 		return
 	}
@@ -515,7 +563,7 @@ type execResp struct {
 func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail()
+		ns.unauth.fail(r)
 		log.Printf("net: refused exec from %s: %v", r.RemoteAddr, err)
 		writeJSON(w, 403, execResp{Error: err.Error(), Code: 1})
 		return
@@ -539,7 +587,7 @@ func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 403, execResp{Error: fmt.Sprintf("%q can't be run remotely", req.Args[0]), Code: 2})
 		return
 	}
-	log.Printf("net: %s runs: ttm %s", p.Name, strings.Join(req.Args, " "))
+	log.Printf("net: %s runs: ttm %q", p.Name, req.Args)
 	ctx, cancel := context.WithTimeout(r.Context(), remoteTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, selfPath(), req.Args...)
@@ -601,12 +649,13 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		json.Unmarshal(b, &ps)
 	}
 	if ps.Code == "" || time.Now().After(ps.Expires) {
+		ns.unauth.fail(r)
 		writeJSON(w, 403, pairResp{Error: "this computer is not accepting pairing; run `ttm pair --accept` on it"})
 		return
 	}
 	var req pairReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || len(req.MAC) != sha256.Size {
-		ns.unauth.fail()
+		ns.unauth.fail(r)
 		writeJSON(w, 400, pairResp{Error: "bad request"}) // malformed: the code stays valid
 		return
 	}
@@ -614,18 +663,28 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 	clientEd := peerEd(*r.TLS)
 	clientML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), req.MLDSAKey)
 	if clientEd == nil || err != nil {
-		ns.unauth.fail()
+		ns.unauth.fail(r)
 		writeJSON(w, 400, pairResp{Error: "bad request"})
 		return
 	}
-	// A well-formed attempt uses the code up, right or wrong: one guess per code.
-	os.Remove(pairStatePath())
+	// At most 5 well-formed guesses per code (60 bits: guessing is hopeless either
+	// way; a few tries just make it harder for a stranger to burn your code).
 	if !hmac.Equal(req.MAC, pairMAC(ps.Code, "client", serverEd, clientEd, req.MLDSAKey)) {
-		ns.unauth.fail()
-		log.Printf("net: pairing attempt from %s with wrong code; code invalidated", r.RemoteAddr)
-		writeJSON(w, 403, pairResp{Error: "wrong pairing code (the code is now used up; create a new one)"})
+		ns.unauth.fail(r)
+		ps.Attempts++
+		if ps.Attempts >= maxPairAttempts {
+			os.Remove(pairStatePath())
+			log.Printf("net: pairing attempt from %s with wrong code; code used up", r.RemoteAddr)
+			writeJSON(w, 403, pairResp{Error: "wrong pairing code (the code is now used up; create a new one)"})
+			return
+		}
+		b, _ := json.Marshal(ps)
+		writeFileAtomic(pairStatePath(), b, 0o600)
+		log.Printf("net: pairing attempt from %s with wrong code (%d/%d)", r.RemoteAddr, ps.Attempts, maxPairAttempts)
+		writeJSON(w, 403, pairResp{Error: "wrong pairing code"})
 		return
 	}
+	os.Remove(pairStatePath()) // used
 	// proof the client holds the ML-DSA key it sent, bound to this connection
 	if err := verifyConn(clientML, "client", *r.TLS, r.Header.Get(sigHeader)); err != nil {
 		writeJSON(w, 403, pairResp{Error: err.Error()})
@@ -633,7 +692,7 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	port := req.Port
-	if port == 0 {
+	if port <= 0 || port > 65535 {
 		port = defaultPort
 	}
 	var name string
@@ -772,6 +831,9 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 		if resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "" {
 			return fail(errNotPairedThere)
 		}
+		if resp.StatusCode == 429 {
+			return fail(errors.New("the other computer is rate limiting requests from this address; try again shortly"))
+		}
 		if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {
 			return fail(fmt.Errorf("server failed post-quantum authentication: %w", err))
 		}
@@ -833,7 +895,18 @@ func discover(timeout time.Duration) []discovered {
 	seen := map[string]*discovered{}
 	done := make(chan struct{})
 	go func() {
-		for e := range entries {
+		defer close(done)
+		for {
+			var e *zeroconf.ServiceEntry
+			select {
+			case <-ctx.Done():
+				return
+			case x, ok := <-entries:
+				if !ok {
+					return
+				}
+				e = x
+			}
 			d := &discovered{Name: e.Instance}
 			for _, t := range e.Text {
 				if v, ok := strings.CutPrefix(t, "id="); ok {
@@ -851,30 +924,23 @@ func discover(timeout time.Duration) []discovered {
 					d.Addrs = append(d.Addrs, net.JoinHostPort(ip.String(), strconv.Itoa(e.Port)))
 				}
 			}
-			if d.PubKey != "" && len(d.Addrs) > 0 {
-				if old := seen[d.PubKey]; old != nil { // merge, don't let a later answer replace
-					for _, a := range d.Addrs {
-						if !slices.Contains(old.Addrs, a) {
-							old.Addrs = append(old.Addrs, a)
-						}
+			if d.PubKey == "" || len(d.Addrs) == 0 {
+				continue
+			}
+			if old := seen[d.PubKey]; old != nil { // merge (bounded), don't replace
+				for _, a := range d.Addrs {
+					if len(old.Addrs) < 8 && !slices.Contains(old.Addrs, a) {
+						old.Addrs = append(old.Addrs, a)
 					}
-				} else {
-					seen[d.PubKey] = d
 				}
+			} else if len(seen) < 64 {
+				d.Addrs = d.Addrs[:min(len(d.Addrs), 8)]
+				seen[d.PubKey] = d
 			}
 		}
-		close(done)
 	}()
 	if err := zeroconf.Browse(ctx, mdnsService, "local.", entries); err != nil {
-		// on early failures zeroconf returns without closing the channel
-		select {
-		case <-done:
-		default:
-			func() {
-				defer func() { recover() }() // in case it was closed after all
-				close(entries)
-			}()
-		}
+		cancel() // ends the consumer; we never close the library's channel
 	}
 	<-done
 	var out []discovered
@@ -884,18 +950,27 @@ func discover(timeout time.Duration) []discovered {
 	return out
 }
 
-// peerAddrs: fresh mDNS addresses first, then the remembered ones.
+// peerAddrs: the last address that worked first (so spoofed mDNS answers can't
+// stall us), then fresh mDNS addresses, then older remembered ones.
 func peerAddrs(p *Peer, found []discovered) []string {
 	var addrs []string
-	for _, d := range found {
-		if d.PubKey == p.PubKey {
-			addrs = append(addrs, d.Addrs...)
-		}
-	}
-	for _, a := range p.Addrs {
+	add := func(a string) {
 		if !slices.Contains(addrs, a) {
 			addrs = append(addrs, a)
 		}
+	}
+	if len(p.Addrs) > 0 {
+		add(p.Addrs[0])
+	}
+	for _, d := range found {
+		if d.PubKey == p.PubKey {
+			for _, a := range d.Addrs {
+				add(a)
+			}
+		}
+	}
+	for _, a := range p.Addrs {
+		add(a)
 	}
 	return addrs
 }
@@ -923,7 +998,7 @@ func callPeer(cfg *Config, p *Peer, found []discovered, path string, in any, tim
 	if lastErr == nil {
 		lastErr = errors.New("no known address (not seen on this network; `ttm peer addr " + p.Name + " HOST[:PORT]`)")
 	}
-	return nil, "", fmt.Errorf("%s unreachable: %v", p.Name, lastErr)
+	return nil, "", fmt.Errorf("%s unreachable: %w", p.Name, lastErr)
 }
 
 // remoteExec runs `ttm <args>` on a paired peer and returns its output and exit code.

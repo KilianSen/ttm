@@ -111,14 +111,37 @@ func excludedPIDs(procs []procEntry) map[int]bool {
 	return ex
 }
 
+// isServerArgs recognises `claude remote-control` / `claude rc`, also when started
+// through a wrapper such as `node /path/to/claude/cli.js rc`.
 func isServerArgs(args string) bool {
 	f := strings.Fields(args)
-	for i, a := range f {
-		if i > 0 && (a == "remote-control" || a == "rc") {
-			return strings.Contains(strings.ToLower(f[0]), "claude")
+	sawClaude := false
+	for _, a := range f {
+		if strings.Contains(strings.ToLower(filepath.Base(a)), "claude") || strings.Contains(strings.ToLower(a), "/claude") || strings.Contains(strings.ToLower(a), `\claude`) {
+			sawClaude = true
+			continue
+		}
+		if sawClaude && (a == "remote-control" || a == "rc") {
+			return true
+		}
+		if sawClaude && !strings.HasPrefix(a, "-") && !strings.HasSuffix(a, ".js") && !strings.HasSuffix(a, ".mjs") {
+			return false // some other subcommand
 		}
 	}
 	return false
+}
+
+// flagValue reads --name value or --name=value from a command line.
+func flagValue(args []string, name string) string {
+	for i, a := range args {
+		if a == name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if v, ok := strings.CutPrefix(a, name+"="); ok {
+			return v
+		}
+	}
+	return ""
 }
 
 func findAdoptable() []adoptable {
@@ -249,6 +272,21 @@ func cmdAdopt(args []string) error {
 	if cfg.host(n) != nil {
 		return fmt.Errorf("a host named %q already exists (use --name)", n)
 	}
+	if d, err := absDir(a.Dir); err == nil {
+		a.Dir = d // same spelling as hosts added with `ttm add`
+	} else {
+		return fmt.Errorf("pid %d runs in %s, which is not accessible: %v", pid, a.Dir, err)
+	}
+	if a.Kind == "terminal" {
+		if a.Session == "" {
+			return fmt.Errorf("pid %d has no conversation id yet; send it a message first", pid)
+		}
+		for _, x := range cfg.Hosts {
+			if x.Session == a.Session {
+				return fmt.Errorf("its conversation is already pinned by TTM as %q", x.Name)
+			}
+		}
+	}
 	if trustedBy(a.Dir) == "" {
 		return fmt.Errorf("%s is not trusted (unexpected for a folder Claude runs in): `ttm trust %s` first", a.Dir, a.Dir)
 	}
@@ -284,16 +322,9 @@ func cmdAdopt(args []string) error {
 	} else {
 		h.Mode = "server"
 		f := strings.Fields(a.Args)
-		for i := 0; i+1 < len(f); i++ {
-			switch f[i] {
-			case "--spawn":
-				h.Spawn = f[i+1]
-			case "--permission-mode":
-				h.PermissionMode = f[i+1]
-			case "--capacity":
-				h.Capacity, _ = strconv.Atoi(f[i+1])
-			}
-		}
+		h.Spawn = flagValue(f, "--spawn")
+		h.PermissionMode = flagValue(f, "--permission-mode")
+		h.Capacity, _ = strconv.Atoi(flagValue(f, "--capacity"))
 		fmt.Printf("… stopping server pid %d gracefully (its sessions are preserved)\n", pid)
 		procStop(pid, stopGrace)
 	}

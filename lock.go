@@ -14,16 +14,22 @@ type fileLock struct{ f *os.File }
 
 var errLocked = errors.New("locked by another process")
 
-// tryLock takes the lock without waiting, or returns errLocked.
+// tryLock takes the lock without waiting. It returns errLocked only when another
+// process holds the lock; any other failure is returned as is.
 func tryLock(path string) (*fileLock, error) {
-	os.MkdirAll(filepath.Dir(path), 0o700)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if err := lockFile(f, false); err != nil {
 		f.Close()
-		return nil, errLocked
+		if isLockBusy(err) {
+			return nil, errLocked
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return &fileLock{f: f}, nil
 }
@@ -33,7 +39,7 @@ func waitLock(path string, timeout time.Duration) (*fileLock, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		l, err := tryLock(path)
-		if err != errLocked || time.Now().After(deadline) {
+		if !errors.Is(err, errLocked) || time.Now().After(deadline) {
 			return l, err
 		}
 		time.Sleep(20 * time.Millisecond)

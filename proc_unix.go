@@ -131,7 +131,11 @@ func procTerminate(pid int, grace time.Duration) {
 	if pid <= 0 {
 		return
 	}
-	syscall.Kill(pid, syscall.SIGTERM)
+	target := pid // the whole group if it leads one (TTM's sessions do), so tools it started end too
+	if pg, err := syscall.Getpgid(pid); err == nil && pg == pid {
+		target = -pid
+	}
+	syscall.Kill(target, syscall.SIGTERM)
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if !procAlive(pid) {
@@ -139,7 +143,7 @@ func procTerminate(pid int, grace time.Duration) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	syscall.Kill(pid, syscall.SIGKILL)
+	syscall.Kill(target, syscall.SIGKILL)
 }
 
 const sigHUP = syscall.SIGHUP

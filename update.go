@@ -107,49 +107,104 @@ func latestRelease(repo string) (*release, error) {
 		return nil, fmt.Errorf("github api: %s", resp.Status)
 	}
 	var r release
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&r); err != nil {
 		return nil, err
 	}
 	return &r, nil
 }
 
-// newer reports whether version tag a is newer than b ("v1.2.3" or "1.2.3").
-// Non-release builds ("dev") are never considered up to date by comparison.
+// newer reports whether version tag a is newer than b ("v1.2.3", "1.2.3-rc.1").
+// A release is newer than its prereleases; non-release builds ("dev") are older
+// than everything.
 func newer(a, b string) bool {
-	pa, pb := semver(a), semver(b)
-	if pb == nil {
-		return pa != nil
-	}
-	if pa == nil {
+	va, vb := parseVersion(a), parseVersion(b)
+	if va == nil {
 		return false
 	}
-	for i := 0; i < 3; i++ {
-		if pa[i] != pb[i] {
-			return pa[i] > pb[i]
-		}
+	if vb == nil {
+		return true
 	}
-	return false
+	return compareVersions(va, vb) > 0
 }
 
+type ver struct {
+	core [3]int
+	pre  []string // empty for a release
+}
+
+// semver is kept for callers that only need "is this a real version".
 func semver(v string) []int {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	v, _, _ = strings.Cut(v, "-")
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
+	p := parseVersion(v)
+	if p == nil {
 		return nil
 	}
-	out := make([]int, 3)
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil {
-			return nil
-		}
-		out[i] = n
-	}
-	return out
+	return p.core[:]
 }
 
-func download(url string, w io.Writer) error {
+func parseVersion(v string) *ver {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	v, _, _ = strings.Cut(v, "+") // build metadata doesn't count
+	core, pre, hasPre := strings.Cut(v, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 || (hasPre && pre == "") {
+		return nil
+	}
+	var out ver
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 || (len(p) > 1 && p[0] == '0') {
+			return nil
+		}
+		out.core[i] = n
+	}
+	if hasPre {
+		out.pre = strings.Split(pre, ".")
+	}
+	return &out
+}
+
+func compareVersions(a, b *ver) int {
+	for i := 0; i < 3; i++ {
+		if a.core[i] != b.core[i] {
+			return cmpInt(a.core[i], b.core[i])
+		}
+	}
+	switch {
+	case len(a.pre) == 0 && len(b.pre) == 0:
+		return 0
+	case len(a.pre) == 0:
+		return 1 // release > prerelease
+	case len(b.pre) == 0:
+		return -1
+	}
+	for i := 0; i < len(a.pre) && i < len(b.pre); i++ {
+		x, ex := strconv.Atoi(a.pre[i])
+		y, ey := strconv.Atoi(b.pre[i])
+		switch {
+		case ex == nil && ey == nil && x != y:
+			return cmpInt(x, y)
+		case ex == nil && ey != nil:
+			return -1 // numeric identifiers sort first
+		case ex != nil && ey == nil:
+			return 1
+		case ex != nil && a.pre[i] != b.pre[i]:
+			return strings.Compare(a.pre[i], b.pre[i])
+		}
+	}
+	return cmpInt(len(a.pre), len(b.pre))
+}
+
+func cmpInt(a, b int) int {
+	switch {
+	case a > b:
+		return 1
+	case a < b:
+		return -1
+	}
+	return 0
+}
+
+func download(url string, w io.Writer, maxBytes int64) error {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return err
@@ -166,7 +221,10 @@ func download(url string, w io.Writer) error {
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("download %s: %s", url, resp.Status)
 	}
-	_, err = io.Copy(w, io.LimitReader(resp.Body, maxBinarySize))
+	n, err := io.Copy(w, io.LimitReader(resp.Body, maxBytes+1))
+	if err == nil && n > maxBytes {
+		return fmt.Errorf("download %s: larger than %d bytes", url, maxBytes)
+	}
 	return err
 }
 
@@ -199,6 +257,12 @@ func installRelease(rel *release, force bool) (string, error) {
 	if !force && !newer(rel.Tag, version) {
 		return "", nil
 	}
+	l, err := waitLock(filepath.Join(stateDir(), "update.lock"), 5*time.Minute)
+	if err != nil {
+		return "", err
+	}
+	defer l.Unlock()
+	relVer := strings.TrimPrefix(rel.Tag, "v")
 	binURL, sumURL, sigURL := rel.asset(assetName()), rel.asset("SHA256SUMS"), rel.asset("SHA256SUMS.sig")
 	if binURL == "" || sumURL == "" {
 		return "", fmt.Errorf("release %s has no %s or SHA256SUMS", rel.Tag, assetName())
@@ -207,22 +271,23 @@ func installRelease(rel *release, force bool) (string, error) {
 		return "", fmt.Errorf("release %s is not signed (no SHA256SUMS.sig); not installing it", rel.Tag)
 	}
 	var sums, sig bytes.Buffer
-	if err := download(sumURL, &sums); err != nil {
+	if err := download(sumURL, &sums, 1<<20); err != nil {
 		return "", err
 	}
-	if err := download(sigURL, &sig); err != nil {
+	if err := download(sigURL, &sig, 1<<20); err != nil {
 		return "", err
 	}
 	if err := verifyRelease(sums.Bytes(), sig.Bytes()); err != nil {
 		return "", fmt.Errorf("release %s: %w; not installing it", rel.Tag, err)
 	}
-	want := ""
-	sc := bufio.NewScanner(bytes.NewReader(sums.Bytes()))
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
-		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == assetName() {
-			want = strings.ToLower(f[0])
-		}
+	// The signed SHA256SUMS names its version ("# version X"): an old, validly
+	// signed release can't be re-published under a newer tag to downgrade us.
+	want, signedVer := parseSums(sums.Bytes(), assetName())
+	if signedVer != relVer {
+		return "", fmt.Errorf("release %s: signed version is %q, not %q; not installing it", rel.Tag, signedVer, relVer)
+	}
+	if !force && !newer(signedVer, version) {
+		return "", fmt.Errorf("release %s is not newer than %s; not installing it", signedVer, version)
 	}
 	if want == "" {
 		return "", fmt.Errorf("SHA256SUMS of %s lists no %s", rel.Tag, assetName())
@@ -232,25 +297,34 @@ func installRelease(rel *release, force bool) (string, error) {
 	if target == "" {
 		return "", fmt.Errorf("cannot locate own binary")
 	}
-	f, err := os.CreateTemp(filepath.Dir(target), ".ttm-update-*")
+	pattern := ".ttm-update-*"
+	if runtime.GOOS == "windows" {
+		pattern += ".exe" // Windows only runs files with an executable extension
+	}
+	f, err := os.CreateTemp(filepath.Dir(target), pattern)
 	if err != nil {
 		return "", err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp) // no-op once renamed into place
 	h := sha256.New()
-	err = download(binURL, io.MultiWriter(f, h))
-	f.Close()
+	err = download(binURL, io.MultiWriter(f, h), maxBinarySize)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		return "", err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
 		return "", fmt.Errorf("checksum mismatch for %s: got %s, want %s", assetName(), got, want)
 	}
-	os.Chmod(tmp, 0o755)
-	// make sure the new binary actually runs on this machine before swapping
-	if out, err := quiet(exec.Command(tmp, "version")).Output(); err != nil || !strings.HasPrefix(string(out), "ttm ") {
-		return "", fmt.Errorf("downloaded binary does not run: %v", err)
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return "", err
+	}
+	// the new binary must run here and say it is the signed version
+	out, err := quiet(exec.Command(tmp, "version")).Output()
+	if f := strings.Fields(string(out)); err != nil || len(f) < 2 || f[0] != "ttm" || f[1] != relVer {
+		return "", fmt.Errorf("downloaded binary does not run or reports the wrong version (%q, %v)", strings.TrimSpace(string(out)), err)
 	}
 	if err := replaceBinary(tmp, target); err != nil {
 		return "", err
@@ -258,22 +332,49 @@ func installRelease(rel *release, force bool) (string, error) {
 	return strings.TrimPrefix(rel.Tag, "v"), nil
 }
 
+// parseSums returns the checksum for asset and the version the file declares.
+func parseSums(sums []byte, asset string) (sum, ver string) {
+	sc := bufio.NewScanner(bytes.NewReader(sums))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 3 && f[0] == "#" && f[1] == "version" {
+			ver = f[2]
+		}
+		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == asset {
+			sum = strings.ToLower(f[0])
+		}
+	}
+	return sum, ver
+}
+
 // replaceBinary moves src over dst. Windows can't overwrite a running exe but
 // can rename it away, so the old one goes to dst.old (removed at next start).
 func replaceBinary(src, dst string) error {
 	if runtime.GOOS == "windows" {
 		os.Remove(dst + ".old")
-		if err := os.Rename(dst, dst+".old"); err != nil && !os.IsNotExist(err) {
+		if err := retryRename(dst, dst+".old"); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
-	if err := os.Rename(src, dst); err != nil {
+	if err := retryRename(src, dst); err != nil {
 		if runtime.GOOS == "windows" {
-			os.Rename(dst+".old", dst) // roll back
+			retryRename(dst+".old", dst) // roll back
 		}
 		return err
 	}
 	return nil
+}
+
+// retryRename: on Windows, antivirus or indexers briefly hold new files open.
+func retryRename(from, to string) error {
+	var err error
+	for i := 0; i < 20; i++ {
+		if err = os.Rename(from, to); err == nil || runtime.GOOS != "windows" || os.IsNotExist(err) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return err
 }
 
 // verifyRelease checks the hybrid release signature over SHA256SUMS.

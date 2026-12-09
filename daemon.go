@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -43,6 +45,7 @@ type runner struct {
 
 type daemon struct {
 	lock     *fileLock
+	sock     net.Listener // local attach socket
 	cfg      *Config
 	cfgSum   [32]byte
 	runners  map[string]*runner
@@ -103,10 +106,10 @@ func runDaemon() error {
 	d.adoptOrStop()
 	d.state.DaemonPID = os.Getpid()
 	nextCheck := time.Now().Add(firstCheckIn)
-	sockLn := serveAttachSocket()
+	d.sock = serveAttachSocket()
 	defer func() {
-		if sockLn != nil {
-			sockLn.Close()
+		if d.sock != nil { // nil after a handover: the socket file is the new daemon's
+			d.sock.Close()
 			os.Remove(attachSockPath())
 		}
 	}()
@@ -192,7 +195,11 @@ func (d *daemon) adoptOrStop() {
 			continue
 		}
 		log.Printf("[%s] stopping leftover process %d from previous daemon", name, pid)
-		procStop(pid, stopGrace)
+		if h != nil && h.Mode == "session" {
+			procTerminate(pid, stopGrace)
+		} else {
+			procStop(pid, stopGrace)
+		}
 	}
 }
 
@@ -200,17 +207,27 @@ func (d *daemon) adoptOrStop() {
 // gracefully (their hidden terminal belongs to us), server-mode processes keep
 // running and the new daemon adopts them.
 func (d *daemon) reexec() error {
+	var sessions []*runner
 	for name, r := range d.runners {
 		if r.closer != nil {
 			log.Printf("[%s] stopping for handover (will resume)", name)
-			d.stop(r)
-			delete(d.runners, name)
-			d.hs(name).Status, d.hs(name).PID = "stopped", 0
+			sessions = append(sessions, r)
 		}
+	}
+	d.stopRunners(sessions)
+	for _, r := range sessions {
+		delete(d.runners, r.host.Name)
+		d.hs(r.host.Name).Status, d.hs(r.host.Name).PID = "stopped", 0
 	}
 	d.writeState()
 	if d.net != nil {
 		d.net.Close()
+	}
+	// the new daemon binds its own socket: remove ours before handing over
+	if d.sock != nil {
+		d.sock.Close()
+		os.Remove(attachSockPath())
+		d.sock = nil
 	}
 	if underServiceManager() {
 		log.Printf("handing over: exiting so the service manager starts the new version")
@@ -237,7 +254,9 @@ func (d *daemon) reconcile() (action string) {
 	for _, h := range cfg.Hosts {
 		want[h.Name] = h
 	}
-	// stop removed / disabled / changed hosts
+	// stop removed / disabled / changed hosts (in parallel; each is dropped from
+	// runners afterwards even if its pipes linger, so we never stop it twice)
+	var toStop []*runner
 	for name, r := range d.runners {
 		h := want[name]
 		if h == nil || h.Disabled || hostSpec(cfg, h) != r.spec {
@@ -248,8 +267,15 @@ func (d *daemon) reconcile() (action string) {
 				reason = "config changed"
 			}
 			log.Printf("[%s] stopping (%s)", name, reason)
-			d.stop(r)
+			toStop = append(toStop, r)
 		}
+	}
+	d.stopRunners(toStop)
+	for _, r := range toStop {
+		delete(d.runners, r.host.Name)
+		hs := d.hs(r.host.Name)
+		hs.Status, hs.PID = "stopped", 0
+		d.failures[r.host.Name] = 0
 	}
 	// reap exited runners
 	for name, r := range d.runners {
@@ -349,6 +375,9 @@ func (d *daemon) reloadConfig() {
 		log.Printf("config reloaded")
 	}
 	d.cfg, d.cfgSum = &c, sum
+	if d.net != nil {
+		d.net.pruneUnpaired(&c)
+	}
 }
 
 // handleRequests: the CLI drops files like "<name>.restart" into the requests dir.
@@ -374,7 +403,7 @@ func (d *daemon) handleRequests() (action string) {
 			log.Printf("[%s] restart requested", name)
 			d.stop(r)
 			delete(d.runners, name)
-			d.hs(name).Status = "stopped"
+			d.hs(name).Status, d.hs(name).PID = "stopped", 0
 		}
 		d.hs(name).NextTry = time.Time{}
 		d.failures[name] = 0
@@ -461,7 +490,7 @@ func (d *daemon) start(c *Config, h *Host) (*runner, error) {
 			err := cmd.Wait()
 			r.exitMsg = exitString(err)
 			taps.CompareAndDelete(h.Name, tap)
-			p.Close()
+			tap.close()
 			select { // let the tap finish draining before the log closes
 			case <-tap.done:
 			case <-time.After(5 * time.Second):
@@ -476,6 +505,7 @@ func (d *daemon) start(c *Config, h *Host) (*runner, error) {
 	cmd.Dir = h.Dir
 	cmd.Env = childEnv(c)
 	cmd.Stdout, cmd.Stderr = logw, logw
+	cmd.WaitDelay = 5 * time.Second // a grandchild holding the pipes can't keep Wait from returning
 	cmd.SysProcAttr = childSysProcAttr()
 	if err := cmd.Start(); err != nil {
 		logw.Close()
@@ -509,20 +539,29 @@ func (d *daemon) stop(r *runner) {
 	}
 	select {
 	case <-r.done:
-	case <-time.After(stopGrace + 5*time.Second):
+	case <-time.After(5 * time.Second): // killed already; only pipes/pty may linger
 		if r.closer != nil {
 			r.closer.Close()
 		}
 	}
 }
 
-func (d *daemon) stopAll() {
+// stopRunners stops several runners in parallel.
+func (d *daemon) stopRunners(rs []*runner) {
 	var wg sync.WaitGroup
-	for _, r := range d.runners {
+	for _, r := range rs {
 		wg.Add(1)
 		go func(r *runner) { defer wg.Done(); d.stop(r) }(r)
 	}
 	wg.Wait()
+}
+
+func (d *daemon) stopAll() {
+	var rs []*runner
+	for _, r := range d.runners {
+		rs = append(rs, r)
+	}
+	d.stopRunners(rs)
 	for name := range d.runners {
 		d.hs(name).Status, d.hs(name).PID = "stopped", 0
 	}
@@ -540,6 +579,9 @@ func daemonPID() int {
 	if err == nil {
 		l.Unlock()
 		return 0
+	}
+	if !errors.Is(err, errLocked) {
+		return 0 // can't tell (e.g. permissions): don't claim a daemon is running
 	}
 	if pid := daemonPIDFile(); pid > 0 {
 		return pid
@@ -582,8 +624,15 @@ func openCappedLog(path string) (*cappedLog, error) {
 func (l *cappedLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || l.f == nil {
+	if l.closed {
 		return 0, os.ErrClosed
+	}
+	if l.f == nil { // an earlier rotation failed to reopen: try again
+		f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		l.f, l.n = f, 0
 	}
 	if l.n+int64(len(p)) > maxLogBytes {
 		l.f.Close()

@@ -120,6 +120,33 @@ func newTap(p pty.Pty, logw io.Writer) *ptyTap {
 	return t
 }
 
+// close marks the session ended and closes its pty, never in the middle of a
+// resize or write.
+func (t *ptyTap) close() {
+	t.resizeM.Lock()
+	defer t.resizeM.Unlock()
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	if t.p != nil {
+		t.p.Close()
+	}
+}
+
+func (t *ptyTap) isClosed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closed
+}
+
+func (t *ptyTap) write(b []byte) {
+	t.resizeM.Lock()
+	defer t.resizeM.Unlock()
+	if !t.isClosed() {
+		t.p.Write(b)
+	}
+}
+
 func (t *ptyTap) resize(cols, rows int) {
 	if cols < 20 || rows < 5 || cols > 1000 || rows > 500 {
 		return
@@ -128,8 +155,11 @@ func (t *ptyTap) resize(cols, rows int) {
 	defer t.resizeM.Unlock()
 	t.mu.Lock()
 	t.cols, t.rows = cols, rows
+	closed := t.closed
 	t.mu.Unlock()
-	t.p.Resize(cols, rows)
+	if !closed {
+		t.p.Resize(cols, rows)
+	}
 }
 
 // redraw nudges the TUI to repaint everything (a size change makes it redraw).
@@ -137,8 +167,11 @@ func (t *ptyTap) redraw() {
 	t.resizeM.Lock()
 	defer t.resizeM.Unlock()
 	t.mu.Lock()
-	c, r := t.cols, t.rows
+	c, r, closed := t.cols, t.rows, t.closed
 	t.mu.Unlock()
+	if closed {
+		return
+	}
 	t.p.Resize(c-1, r)
 	time.Sleep(80 * time.Millisecond)
 	t.p.Resize(c, r)
@@ -182,7 +215,7 @@ func (t *ptyTap) serve(conn io.ReadWriter, interactive bool, cols, rows int) {
 			switch typ {
 			case frameData:
 				if interactive {
-					t.p.Write(data)
+					t.write(data)
 				}
 			case frameResize:
 				if interactive && len(data) == 4 {
@@ -268,7 +301,10 @@ func handleAttachConn(c net.Conn) {
 	c.SetReadDeadline(time.Time{})
 	br = bufio.NewReader(io.MultiReader(br, c)) // past the handshake: no size limit
 	var req attachReq
-	json.Unmarshal(line, &req)
+	if err := json.Unmarshal(line, &req); err != nil {
+		fmt.Fprint(c, "ERR bad request\n")
+		return
+	}
 	t, err := lookupTap(req.Name)
 	if err != nil {
 		fmt.Fprintf(c, "ERR %s\n", err)
@@ -286,7 +322,7 @@ func handleAttachConn(c net.Conn) {
 func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail()
+		ns.unauth.fail(r)
 		writeJSON(w, 403, map[string]string{"error": err.Error()})
 		return
 	}
@@ -314,8 +350,10 @@ func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	ns.trackHijack(conn, true)
-	defer ns.trackHijack(conn, false)
+	if !ns.trackHijack(conn, p.PubKey) {
+		return // server closing or too many streams
+	}
+	defer ns.untrackHijack(conn)
 	conn.SetDeadline(time.Time{})
 	fmt.Fprintf(brw, "HTTP/1.1 200 OK\r\n%s: %s\r\nContent-Type: application/x-ttm-stream\r\n\r\n", sigHeader, sig)
 	brw.Flush()
@@ -414,7 +452,7 @@ func cmdAttach(args []string, peer string) error {
 		once.Do(func() {
 			// undo modes the session's TUI may have switched on: mouse reporting,
 			// bracketed paste, hidden cursor, alternate screen, colors
-			os.Stdout.WriteString("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25h\x1b[0m")
+			os.Stdout.WriteString("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m")
 			term.Restore(fd, old)
 			restoreVT()
 		})
@@ -479,7 +517,9 @@ func cmdAttach(args []string, peer string) error {
 			}
 		}
 	}()
+	outDone := make(chan struct{})
 	go func() { // output
+		defer close(outDone)
 		for {
 			typ, data, err := readFrame(stream)
 			if err != nil {
@@ -496,6 +536,11 @@ func cmdAttach(args []string, peer string) error {
 		}
 	}()
 	why := <-quit
+	closer.Close() // stop the stream, then let the output goroutine finish writing
+	select {
+	case <-outDone:
+	case <-time.After(time.Second):
+	}
 	restore()
 	fmt.Printf("\r\n[ttm] %s: %s\r\n", where, why)
 	return nil
@@ -514,6 +559,9 @@ func streamPeer(cfg *Config, p *Peer, found []discovered, path string, in any) (
 	var lastErr error
 	for _, a := range peerAddrs(p, found) {
 		conn, br, err := peerCall{id: id, name: cfg.Prefix, addr: a, wantEd: ed, serverML: ml}.stream(path, in)
+		if err == nil {
+			rememberAddr(p.PubKey, a)
+		}
 		if err != nil {
 			lastErr = err
 			if strings.Contains(err.Error(), "no host") || strings.Contains(err.Error(), "server host") || strings.Contains(err.Error(), "not running") {

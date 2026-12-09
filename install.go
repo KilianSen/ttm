@@ -16,6 +16,9 @@ import (
 
 const serviceLabel = "com.ttm.daemon"
 
+// systemdEscape: systemd expands %-specifiers in unit values; keep them literal.
+func systemdEscape(s string) string { return strings.ReplaceAll(s, "%", "%%") }
+
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // installedBinPath: where `ttm install` copies itself.
@@ -87,7 +90,7 @@ func registerSystemd(bin string, env map[string]string) (string, error) {
 	unit := filepath.Join(h, ".config", "systemd", "user", "ttm.service")
 	var envLines strings.Builder
 	for k, v := range env {
-		fmt.Fprintf(&envLines, "Environment=%s\n", strconv.Quote(k+"="+v))
+		fmt.Fprintf(&envLines, "Environment=%s\n", systemdEscape(strconv.Quote(k+"="+v)))
 	}
 	content := fmt.Sprintf(`[Unit]
 Description=TTM - keeps Claude remote-control sessions alive
@@ -105,7 +108,7 @@ TimeoutStopSec=40
 %s
 [Install]
 WantedBy=default.target
-`, strconv.Quote(bin), envLines.String())
+`, systemdEscape(strconv.Quote(bin)), envLines.String())
 	if err := writeFileAtomic(unit, []byte(content), 0o644); err != nil {
 		return "", err
 	}
@@ -172,6 +175,7 @@ func registerLaunchd(bin string, env map[string]string) (string, error) {
 </dict>
 </plist>
 `, serviceLabel, xmlEsc(bin), xmlEsc(filepath.Join(logDir(), "launchd.err")), envXML.String())
+	os.MkdirAll(logDir(), 0o700) // launchd won't create the folder for StandardErrorPath
 	if err := writeFileAtomic(launchdPlist(), []byte(content), 0o644); err != nil {
 		return "", err
 	}
