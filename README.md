@@ -52,7 +52,11 @@ ttm unpair A                      # revoke
 ttm peer addr A 100.64.0.5        # computers on other networks, e.g. over Tailscale
 ```
 
-- **Security.** Each computer has its own ed25519 key. Connections use mutual TLS 1.3, and both sides are pinned to the keys exchanged when they were paired, so there is no CA and no shared secret. The pairing code is 60 bits, works once and expires after 10 minutes. Both sides prove they know it with an HMAC over both public keys, so a machine in the middle can't pair itself in. A wrong code uses the code up.
+- **Security: hybrid post-quantum.**
+  - *Encryption:* TLS 1.3 restricted to the hybrid **X25519 + ML-KEM-768** key exchange (SecP384r1 + ML-KEM-1024 also accepted). Classical-only handshakes are refused, so recorded traffic stays safe against a future quantum computer.
+  - *Authentication, which needs both checks to pass:* each computer has an **ed25519** key, used for the TLS certificates and pinned at pairing, plus an **ML-DSA-65** key (FIPS 204). On every connection each side signs that connection's TLS exporter value with ML-DSA, and the other side verifies it against the pinned key. An attacker would have to break both. There is no CA and no shared secret.
+  - *Pairing:* the code is 60 bits, works once and expires after 10 minutes. Both sides prove they know it with an HMAC over all four public keys as seen on that connection, so a machine in the middle can't pair itself in. A wrong code uses the code up. HMAC with a secret code is not weakened by quantum computers.
+  - Everything uses Go's standard library: `crypto/tls`, `crypto/mlkem` (inside TLS) and `crypto/mldsa`.
 - **What a paired computer can run:** ls, add, rm, start, stop, restart, logs, trust, sessions, resume, doctor, update and version. It cannot run install, uninstall, pair or unpair, and it cannot chain `@` commands. Every remote command is logged on the target computer (`ttm logs daemon`).
 - **Off by default.** Nothing listens until you pair or run `ttm net on`. It uses TCP port 47821 (`ttm net on --port N` to change it) plus mDNS on UDP 5353.
 - **Windows:** the first time TTM listens, Windows Firewall asks whether to allow it. Allow it on private networks, which needs admin once.

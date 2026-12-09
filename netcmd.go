@@ -1,8 +1,10 @@
 package main
 
 import (
-	"crypto/ed25519"
+	"bytes"
 	"crypto/hmac"
+	"crypto/mldsa"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -75,53 +77,50 @@ func runSelf(args []string) (string, int) {
 
 func cmdPeers() error {
 	cfg := mustConfig()
-	priv, err := loadIdentity()
+	id, err := loadIdentity()
 	if err != nil {
 		return err
 	}
-	me := []byte(priv.Public().(ed25519.PublicKey))
+	me := id.edPub()
 	state := "off (`ttm pair --accept` or `ttm net on` to enable)"
 	if cfg.Net.Enabled {
 		state = fmt.Sprintf("on, port %d", cfg.port())
 	}
-	fmt.Printf("this computer: %s  id %s  network %s\n\n", cfg.Prefix, fingerprint(me), state)
+	fmt.Printf("this computer: %s  id %s  network %s\n", cfg.Prefix, id.fingerprint(), state)
+	fmt.Println("security: TLS 1.3 with hybrid post-quantum key exchange; ed25519 + ML-DSA-65 identities")
+	fmt.Println()
 	found := discover(2 * time.Second)
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "PEER\tSTATUS\tVERSION\tADDRESS\tID")
+	fmt.Fprintln(tw, "PEER\tSTATUS\tVERSION\tADDRESS\tKEY EXCHANGE\tID")
 	for _, p := range cfg.Peers {
-		pub, _ := base64.StdEncoding.DecodeString(p.PubKey)
-		status, ver, addr := "unreachable", "", ""
-		c, err := peerClient(cfg, pub, nil)
-		if err == nil {
-			c.Timeout = 3 * time.Second
-			for _, a := range peerAddrs(p, found) {
-				resp, err := c.Get("https://" + a + "/v1/hello")
-				if err != nil {
-					continue
-				}
-				var h map[string]string
-				json.NewDecoder(resp.Body).Decode(&h)
-				resp.Body.Close()
-				if resp.StatusCode == 403 {
-					status, addr = "unpaired on their side", a
-					break
-				}
-				status, ver, addr = "online", h["version"], a
-				rememberAddr(p.PubKey, a)
-				break
+		ed, _ := base64.StdEncoding.DecodeString(p.PubKey)
+		ml, _ := base64.StdEncoding.DecodeString(p.MLDSAKey)
+		status, ver, addr, kex := "unreachable", "", "", ""
+		if _, _, err := p.keys(); err != nil {
+			status = "re-pair needed"
+		} else if res, a, err := callPeer(cfg, p, found, "/v1/hello", struct{}{}, 4*time.Second); err == nil {
+			var h helloResp
+			json.Unmarshal(res.body, &h)
+			addr, kex = a, res.cs.CurveID.String()
+			if res.status == 403 {
+				status = "unpaired on their side"
+			} else {
+				status, ver = "online", h.Version
 			}
+		} else if strings.Contains(err.Error(), "post-quantum") || strings.Contains(err.Error(), "mismatch") {
+			status = "AUTH FAILED: " + err.Error()
 		}
 		if addr == "" && len(p.Addrs) > 0 {
 			addr = p.Addrs[0]
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.Name, status, ver, addr, fingerprint(pub))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, status, ver, addr, kex, fingerprint(ed, ml))
 	}
 	for _, d := range found {
-		pub, _ := base64.StdEncoding.DecodeString(d.PubKey)
-		if string(pub) == string(me) || cfg.peerByKey(pub) != nil {
+		ed, _ := base64.StdEncoding.DecodeString(d.PubKey)
+		if bytes.Equal(ed, me) || cfg.peerByKey(ed) != nil {
 			continue
 		}
-		fmt.Fprintf(tw, "%s\tnot paired\t%s\t%s\t%s\n", d.Name, d.Version, d.Addrs[0], fingerprint(pub))
+		fmt.Fprintf(tw, "%s\tnot paired\t%s\t%s\t\t\n", d.Name, d.Version, d.Addrs[0])
 	}
 	tw.Flush()
 	if len(cfg.Peers) == 0 && len(found) == 0 {
@@ -143,10 +142,13 @@ func cmdPair(args []string) error {
 		if err := writeFileAtomic(pairStatePath(), b, 0o600); err != nil {
 			return err
 		}
-		priv, _ := loadIdentity()
+		id, err := loadIdentity()
+		if err != nil {
+			return err
+		}
 		fmt.Printf("Pairing code for %s (single use, valid %d minutes):\n\n    %s\n\n", cfg.Prefix, int(pairTTL.Minutes()), code)
 		fmt.Printf("On the other computer run:  ttm pair %s %s\n", cfg.Prefix, code)
-		fmt.Printf("(this computer's id: %s)\n", fingerprint(priv.Public().(ed25519.PublicKey)))
+		fmt.Printf("(this computer's id: %s)\n", id.fingerprint())
 		return nil
 	}
 	if len(args) != 2 {
@@ -173,51 +175,50 @@ func cmdPair(args []string) error {
 		return err
 	}
 	cfg = mustConfig()
-	priv, err := loadIdentity()
+	id, err := loadIdentity()
 	if err != nil {
 		return err
 	}
-	me := []byte(priv.Public().(ed25519.PublicKey))
+	myEd, myML := id.edPub(), id.mlPub()
 	var lastErr error
 	for _, a := range addrs {
-		// 1st connection: learn the server's key from the TLS handshake.
-		var serverPub []byte
-		probe, err := peerClient(cfg, nil, &serverPub)
-		if err != nil {
-			return err
-		}
-		probe.Timeout = 15 * time.Second
-		resp, err := probe.Get("https://" + a + "/v1/hello")
+		// One connection: the request body is built after the handshake, so the
+		// proof covers the server key actually seen on this connection.
+		res, err := peerCall{id: id, name: cfg.Prefix, addr: a, timeout: 20 * time.Second}.do("/v1/pair",
+			func(cs tls.ConnectionState) any {
+				return pairReq{Name: cfg.Prefix, Port: cfg.port(), MLDSAKey: myML,
+					MAC: pairMAC(code, "client", peerEd(cs), myEd, myML)}
+			})
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		resp.Body.Close()
-		// 2nd connection: pinned to that key; the proof covers both keys, so a
-		// machine in the middle (different key on either side) makes pairing fail.
-		c, err := peerClient(cfg, serverPub, nil)
-		if err != nil {
-			return err
-		}
-		c.Timeout = 15 * time.Second
 		var r pairResp
-		err = postJSON(c, a, "/v1/pair", pairReq{Name: cfg.Prefix, Port: cfg.port(), MAC: pairMAC(code, "client", serverPub, me)}, &r)
-		if err != nil {
-			lastErr = err
+		if err := json.Unmarshal(res.body, &r); err != nil {
+			lastErr = fmt.Errorf("HTTP %d", res.status)
 			continue
 		}
 		if r.Error != "" {
 			return errors.New(r.Error)
 		}
-		if !hmac.Equal(r.MAC, pairMAC(code, "server", serverPub, me)) {
+		serverEd := res.serverEd
+		if !hmac.Equal(r.MAC, pairMAC(code, "server", serverEd, myEd, myML, r.MLDSAKey)) {
 			return errors.New("the other side did not prove it knows the code: NOT paired (possible impostor on the network)")
 		}
+		serverML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), r.MLDSAKey)
+		if err != nil {
+			return fmt.Errorf("bad ML-DSA key from peer: %w", err)
+		}
+		if err := verifyConn(serverML, "server", res.cs, res.sig); err != nil {
+			return fmt.Errorf("NOT paired: %w", err)
+		}
 		cfg = mustConfig()
-		addPeer(cfg, sanitizeName(r.Name), serverPub, a)
+		name := sanitizeName(r.Name)
+		addPeer(cfg, name, serverEd, r.MLDSAKey, a)
 		if err := saveConfig(cfg); err != nil {
 			return err
 		}
-		fmt.Printf("✓ paired with %s (id %s)\n  try: ttm @%s ls\n", sanitizeName(r.Name), fingerprint(serverPub), sanitizeName(r.Name))
+		fmt.Printf("✓ paired with %s (id %s), key exchange %v\n  try: ttm @%s ls\n", name, fingerprint(serverEd, r.MLDSAKey), res.cs.CurveID, name)
 		return nil
 	}
 	return fmt.Errorf("could not reach %s: %v", target, lastErr)
