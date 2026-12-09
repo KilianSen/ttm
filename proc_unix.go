@@ -16,7 +16,20 @@ import (
 func childSysProcAttr() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
 
 func procAlive(pid int) bool {
-	return syscall.Kill(pid, 0) == nil || syscall.Kill(pid, 0) == syscall.EPERM
+	if pid <= 0 {
+		return false // kill(0/-1, …) would address whole process groups
+	}
+	if err := syscall.Kill(pid, 0); err != nil && err != syscall.EPERM {
+		return false
+	}
+	if runtime.GOOS == "linux" { // a zombie is dead for our purposes
+		if b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+			if i := strings.LastIndexByte(string(b), ')'); i > 0 && i+2 < len(b) && b[i+2] == 'Z' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func procLooksLikeClaude(pid int) bool {
@@ -50,7 +63,7 @@ func procStop(pid int, grace time.Duration) {
 	syscall.Kill(target, syscall.SIGINT)
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if syscall.Kill(pid, 0) != nil {
+		if !procAlive(pid) {
 			return
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -61,14 +74,17 @@ func procStop(pid int, grace time.Duration) {
 func detachDaemon(exe string) error {
 	cmd := exec.Command(exe, "daemon")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 func quiet(c *exec.Cmd) *exec.Cmd    { return c }
 func addToUserPath(dir string) error { return nil }
 func setRunEntry(cmd string) error   { return nil }
 func removeRunEntry()                {}
-func enableVTOutput()                {}
+func enableVTOutput() func()         { return func() {} }
 
 // listProcs: pid, parent and command line of every process (ps works on Linux and macOS).
 func listProcs() []procEntry {
@@ -112,13 +128,18 @@ func procCwd(pid int) string {
 // procTerminate: SIGTERM (an interactive claude treats SIGINT as "clear input"),
 // SIGKILL after grace.
 func procTerminate(pid int, grace time.Duration) {
+	if pid <= 0 {
+		return
+	}
 	syscall.Kill(pid, syscall.SIGTERM)
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if syscall.Kill(pid, 0) != nil {
+		if !procAlive(pid) {
 			return
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	syscall.Kill(pid, syscall.SIGKILL)
 }
+
+const sigHUP = syscall.SIGHUP

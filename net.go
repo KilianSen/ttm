@@ -43,6 +43,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,6 +151,11 @@ func identityPath() string { return filepath.Join(configDir(), "identity.pem") }
 const mlSeedBlock = "TTM MLDSA65 SEED"
 
 func loadIdentity() (*identity, error) {
+	l, err := waitLock(filepath.Join(configDir(), ".identity.lock"), 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer l.Unlock()
 	id := &identity{}
 	b, err := os.ReadFile(identityPath())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -214,7 +220,7 @@ func fingerprint(edPub, mlPub []byte) string {
 
 func selfCert(id *identity, name string) (tls.Certificate, error) {
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		SerialNumber: randSerial(),
 		Subject:      pkix.Name{CommonName: "ttm:" + name},
 		NotBefore:    time.Now().Add(-24 * time.Hour),
 		NotAfter:     time.Now().Add(20 * 365 * 24 * time.Hour),
@@ -226,6 +232,14 @@ func selfCert(id *identity, name string) (tls.Certificate, error) {
 		return tls.Certificate{}, err
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: id.ed}, nil
+}
+
+func randSerial() *big.Int {
+	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		return big.NewInt(time.Now().UnixNano())
+	}
+	return n
 }
 
 func peerEd(cs tls.ConnectionState) []byte {
@@ -304,18 +318,33 @@ func pairMAC(code, role string, keys ...[]byte) []byte {
 // ---- server (runs inside the daemon) ----
 
 type netServer struct {
-	port int
-	id   *identity
-	srv  *http.Server
-	mdns *zeroconf.Server
-	mu   sync.Mutex // serializes pairing
+	port   int
+	id     *identity
+	srv    *http.Server
+	mdns   *zeroconf.Server
+	mu     sync.Mutex // serializes pairing
+	unauth failLimiter
+	execs  chan struct{} // limits concurrent remote commands
+	hjMu   sync.Mutex
+	hj     map[net.Conn]bool // hijacked attach streams, closed with the server
+}
+
+func (ns *netServer) trackHijack(c net.Conn, on bool) {
+	ns.hjMu.Lock()
+	defer ns.hjMu.Unlock()
+	if on {
+		ns.hj[c] = true
+	} else {
+		delete(ns.hj, c)
+	}
 }
 
 func serverTLS(cert tls.Certificate) *tls.Config {
 	return &tls.Config{
-		Certificates:     []tls.Certificate{cert},
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: pqGroups,
+		Certificates:           []tls.Certificate{cert},
+		MinVersion:             tls.VersionTLS13,
+		CurvePreferences:       pqGroups,
+		SessionTicketsDisabled: true, // full handshake (and fresh key checks) every time
 		// Any client cert passes the TLS layer; handlers check it's a paired peer
 		// (classical) AND verify its ML-DSA connection signature (post-quantum).
 		ClientAuth: tls.RequireAnyClientCert,
@@ -331,17 +360,20 @@ func startNet(cfg *Config) (*netServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	ns := &netServer{port: cfg.port(), id: id}
+	ns := &netServer{port: cfg.port(), id: id, execs: make(chan struct{}, 4), hj: map[net.Conn]bool{}}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/exec", ns.signed(ns.handleExec))
-	mux.HandleFunc("/v1/pair", ns.signed(ns.handlePair))
-	mux.HandleFunc("/v1/hello", ns.signed(ns.handleHello))
-	mux.HandleFunc("/v1/attach", ns.signed(ns.handleAttach))
+	mux.HandleFunc("/v1/exec", ns.pq(ns.handleExec))
+	mux.HandleFunc("/v1/pair", ns.pq(ns.handlePair))
+	mux.HandleFunc("/v1/hello", ns.pq(ns.handleHello))
+	mux.HandleFunc("/v1/attach", ns.pq(ns.handleAttach))
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(ns.port))
 	if err != nil {
 		return nil, err
 	}
-	ns.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, TLSConfig: serverTLS(cert)}
+	ns.srv = &http.Server{Handler: mux, TLSConfig: serverTLS(cert),
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
+		ErrorLog: log.New(io.Discard, "", 0)} // TLS handshake noise from scanners
 	go func() {
 		if err := ns.srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("net: %v", err)
@@ -363,24 +395,66 @@ func (ns *netServer) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ns.srv.Shutdown(ctx)
+	ns.hjMu.Lock()
+	for c := range ns.hj {
+		c.Close() // `ttm net off` must also end live attach streams
+	}
+	ns.hjMu.Unlock()
 }
 
-// signed: every response carries our ML-DSA signature over this connection, and
-// the handshake must have used a post-quantum key exchange.
-func (ns *netServer) signed(h http.HandlerFunc) http.HandlerFunc {
+// pq: the handshake must have used a post-quantum key exchange, and requests
+// that fail authentication are rate limited (they cost us a little CPU each).
+func (ns *netServer) pq(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || !isPQ(r.TLS.CurveID) {
 			http.Error(w, "post-quantum key exchange required", 426)
 			return
 		}
-		sig, err := ns.id.signConn("server", *r.TLS)
-		if err != nil {
-			http.Error(w, err.Error(), 500)
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", 405)
 			return
 		}
-		w.Header().Set(sigHeader, sig)
+		if !ns.unauth.allow() {
+			http.Error(w, "too many failed requests, try again shortly", 429)
+			return
+		}
 		h(w, r)
 	}
+}
+
+// sign adds our ML-DSA signature over this connection to the response. Called
+// only once the peer is authenticated (or has proven the pairing code), so
+// unauthenticated clients can't make us do signature work.
+func (ns *netServer) sign(w http.ResponseWriter, r *http.Request) bool {
+	sig, err := ns.id.signConn("server", *r.TLS)
+	if err != nil {
+		http.Error(w, "internal error", 500)
+		return false
+	}
+	w.Header().Set(sigHeader, sig)
+	return true
+}
+
+// failLimiter: at most 30 unauthenticated failures per 10 seconds, server-wide.
+type failLimiter struct {
+	mu    sync.Mutex
+	start time.Time
+	n     int
+}
+
+func (l *failLimiter) allow() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if time.Since(l.start) > 10*time.Second {
+		l.start, l.n = time.Now(), 0
+	}
+	return l.n < 30
+}
+
+func (l *failLimiter) fail() {
+	l.mu.Lock()
+	l.n++
+	l.mu.Unlock()
 }
 
 // authPeer: classical (pinned ed25519 TLS key) AND post-quantum (ML-DSA signature).
@@ -391,7 +465,7 @@ func authPeer(r *http.Request) (*Config, *Peer, error) {
 	}
 	p := cfg.peerByKey(peerEd(*r.TLS))
 	if p == nil {
-		return cfg, nil, errors.New("not paired with this computer")
+		return cfg, nil, errNotPaired
 	}
 	_, ml, err := p.keys()
 	if err != nil {
@@ -402,6 +476,8 @@ func authPeer(r *http.Request) (*Config, *Peer, error) {
 	}
 	return cfg, p, nil
 }
+
+var errNotPaired = errors.New("not paired with this computer")
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -418,10 +494,13 @@ type helloResp struct {
 func (ns *netServer) handleHello(w http.ResponseWriter, r *http.Request) {
 	cfg, p, err := authPeer(r)
 	if p == nil {
+		ns.unauth.fail()
 		writeJSON(w, 403, helloResp{Error: err.Error()})
 		return
 	}
-	writeJSON(w, 200, helloResp{Name: cfg.Prefix, Version: version})
+	if ns.sign(w, r) {
+		writeJSON(w, 200, helloResp{Name: cfg.Prefix, Version: version})
+	}
 }
 
 type execReq struct {
@@ -436,8 +515,19 @@ type execResp struct {
 func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
+		ns.unauth.fail()
 		log.Printf("net: refused exec from %s: %v", r.RemoteAddr, err)
 		writeJSON(w, 403, execResp{Error: err.Error(), Code: 1})
+		return
+	}
+	if !ns.sign(w, r) {
+		return
+	}
+	select {
+	case ns.execs <- struct{}{}:
+		defer func() { <-ns.execs }()
+	default:
+		writeJSON(w, 429, execResp{Error: "busy: too many remote commands running", Code: 1})
 		return
 	}
 	var req execReq
@@ -458,7 +548,13 @@ func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		cmd.Dir = h // relative paths and ~ resolve against the target's home
 	}
 	quiet(cmd)
-	out, err := cmd.CombinedOutput()
+	var buf cappedBuf
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err = cmd.Run()
+	out := buf.b
+	if buf.over {
+		out = append(out, "\n[ttm: output truncated at 1 MiB]\n"...)
+	}
 	code := 0
 	if err != nil {
 		code = 1
@@ -467,6 +563,21 @@ func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, execResp{Output: string(out), Code: code})
+}
+
+// cappedBuf keeps at most 1 MiB of a remote command's output.
+type cappedBuf struct {
+	b    []byte
+	over bool
+}
+
+func (c *cappedBuf) Write(p []byte) (int, error) {
+	if room := 1<<20 - len(c.b); room < len(p) {
+		c.b, c.over = append(c.b, p[:max(room, 0)]...), true
+	} else {
+		c.b = append(c.b, p...)
+	}
+	return len(p), nil
 }
 
 type pairReq struct {
@@ -493,17 +604,24 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 403, pairResp{Error: "this computer is not accepting pairing; run `ttm pair --accept` on it"})
 		return
 	}
-	os.Remove(pairStatePath()) // single use, success or not
 	var req pairReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
-		writeJSON(w, 400, pairResp{Error: "bad request"})
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || len(req.MAC) != sha256.Size {
+		ns.unauth.fail()
+		writeJSON(w, 400, pairResp{Error: "bad request"}) // malformed: the code stays valid
 		return
 	}
 	serverEd, serverML := ns.id.edPub(), ns.id.mlPub()
 	clientEd := peerEd(*r.TLS)
 	clientML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), req.MLDSAKey)
-	if clientEd == nil || err != nil ||
-		!hmac.Equal(req.MAC, pairMAC(ps.Code, "client", serverEd, clientEd, req.MLDSAKey)) {
+	if clientEd == nil || err != nil {
+		ns.unauth.fail()
+		writeJSON(w, 400, pairResp{Error: "bad request"})
+		return
+	}
+	// A well-formed attempt uses the code up, right or wrong: one guess per code.
+	os.Remove(pairStatePath())
+	if !hmac.Equal(req.MAC, pairMAC(ps.Code, "client", serverEd, clientEd, req.MLDSAKey)) {
+		ns.unauth.fail()
 		log.Printf("net: pairing attempt from %s with wrong code; code invalidated", r.RemoteAddr)
 		writeJSON(w, 403, pairResp{Error: "wrong pairing code (the code is now used up; create a new one)"})
 		return
@@ -518,32 +636,52 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 	if port == 0 {
 		port = defaultPort
 	}
-	cfg, err := loadConfig()
+	var name string
+	cfg, err := updateConfig(func(c *Config) error {
+		name = addPeer(c, sanitizeName(req.Name), clientEd, req.MLDSAKey, net.JoinHostPort(host, strconv.Itoa(port)))
+		return nil
+	})
 	if err != nil {
-		writeJSON(w, 500, pairResp{Error: err.Error()})
-		return
-	}
-	name := sanitizeName(req.Name)
-	addPeer(cfg, name, clientEd, req.MLDSAKey, net.JoinHostPort(host, strconv.Itoa(port)))
-	if err := saveConfig(cfg); err != nil {
-		writeJSON(w, 500, pairResp{Error: err.Error()})
+		log.Printf("net: pairing: saving config: %v", err)
+		writeJSON(w, 500, pairResp{Error: "internal error"})
 		return
 	}
 	log.Printf("net: paired with %s (%s)", name, fingerprint(clientEd, req.MLDSAKey))
+	if !ns.sign(w, r) {
+		return
+	}
 	writeJSON(w, 200, pairResp{Name: cfg.Prefix, MLDSAKey: serverML,
 		MAC: pairMAC(ps.Code, "server", serverEd, clientEd, req.MLDSAKey, serverML)})
 }
 
-func addPeer(cfg *Config, name string, edPub, mlPub []byte, addr string) {
+// addPeer records a paired computer (replacing an older pairing with the same
+// key) and returns the name it was stored under: a different computer with the
+// same name is never overwritten, the new one gets a suffix instead.
+func addPeer(cfg *Config, name string, edPub, mlPub []byte, addr string) string {
 	k := base64.StdEncoding.EncodeToString(edPub)
 	var keep []*Peer
 	for _, p := range cfg.Peers {
-		if p.PubKey != k && !strings.EqualFold(p.Name, name) {
+		if p.PubKey != k {
 			keep = append(keep, p)
 		}
 	}
+	if reservedName(name) {
+		name += "-pc"
+	}
+	base := name
+	for i := 2; ; i++ {
+		taken := strings.EqualFold(name, cfg.Prefix)
+		for _, p := range keep {
+			taken = taken || strings.EqualFold(p.Name, name)
+		}
+		if !taken {
+			break
+		}
+		name = fmt.Sprintf("%s-%d", base, i)
+	}
 	cfg.Peers = append(keep, &Peer{Name: name, PubKey: k, MLDSAKey: base64.StdEncoding.EncodeToString(mlPub),
 		Addrs: []string{addr}, Paired: time.Now().Format(time.RFC3339)})
+	return name
 }
 
 // ---- client ----
@@ -616,7 +754,10 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 		in = f(cs) // body that depends on the handshake (pairing proof)
 	}
 	b, _ := json.Marshal(in)
-	req, _ := http.NewRequest("POST", "https://"+pc.addr+path, bytes.NewReader(b))
+	req, err := http.NewRequest("POST", "https://"+pc.addr+path, bytes.NewReader(b))
+	if err != nil {
+		return fail(err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(sigHeader, sig)
 	if err := req.Write(conn); err != nil {
@@ -628,6 +769,9 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 		return fail(err)
 	}
 	if pc.serverML != nil {
+		if resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "" {
+			return fail(errNotPairedThere)
+		}
 		if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {
 			return fail(fmt.Errorf("server failed post-quantum authentication: %w", err))
 		}
@@ -679,6 +823,8 @@ type discovered struct {
 	Addrs   []string
 }
 
+var errNotPairedThere = errors.New("this computer is not paired on the other side (it was unpaired or reinstalled; pair again)")
+
 // discover browses mDNS for other TTM computers on the local network.
 func discover(timeout time.Duration) []discovered {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -706,12 +852,30 @@ func discover(timeout time.Duration) []discovered {
 				}
 			}
 			if d.PubKey != "" && len(d.Addrs) > 0 {
-				seen[d.PubKey] = d
+				if old := seen[d.PubKey]; old != nil { // merge, don't let a later answer replace
+					for _, a := range d.Addrs {
+						if !slices.Contains(old.Addrs, a) {
+							old.Addrs = append(old.Addrs, a)
+						}
+					}
+				} else {
+					seen[d.PubKey] = d
+				}
 			}
 		}
 		close(done)
 	}()
-	zeroconf.Browse(ctx, mdnsService, "local.", entries)
+	if err := zeroconf.Browse(ctx, mdnsService, "local.", entries); err != nil {
+		// on early failures zeroconf returns without closing the channel
+		select {
+		case <-done:
+		default:
+			func() {
+				defer func() { recover() }() // in case it was closed after all
+				close(entries)
+			}()
+		}
+	}
 	<-done
 	var out []discovered
 	for _, d := range seen {
@@ -729,20 +893,11 @@ func peerAddrs(p *Peer, found []discovered) []string {
 		}
 	}
 	for _, a := range p.Addrs {
-		if !contains(addrs, a) {
+		if !slices.Contains(addrs, a) {
 			addrs = append(addrs, a)
 		}
 	}
 	return addrs
-}
-
-func contains(xs []string, s string) bool {
-	for _, x := range xs {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
 
 // callPeer tries each known address of a paired peer with full hybrid authentication.
@@ -793,17 +948,19 @@ func rememberAddr(pubKey, addr string) {
 		return
 	}
 	for _, p := range cfg.Peers {
-		if p.PubKey == pubKey && (len(p.Addrs) == 0 || p.Addrs[0] != addr) {
-			var rest []string
-			for _, a := range p.Addrs {
-				if a != addr {
-					rest = append(rest, a)
-				}
-			}
-			p.Addrs = append([]string{addr}, rest[:min(len(rest), 4)]...)
-			saveConfig(cfg)
+		if p.PubKey == pubKey && len(p.Addrs) > 0 && p.Addrs[0] == addr {
+			return // already first: no write
 		}
 	}
+	updateConfig(func(c *Config) error {
+		for _, p := range c.Peers {
+			if p.PubKey == pubKey {
+				rest := slices.DeleteFunc(slices.Clone(p.Addrs), func(a string) bool { return a == addr })
+				p.Addrs = append([]string{addr}, rest[:min(len(rest), 4)]...)
+			}
+		}
+		return nil
+	})
 }
 
 func hostPort(s string) string {

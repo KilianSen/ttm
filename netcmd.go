@@ -108,11 +108,13 @@ func cmdPeers() error {
 			var h helloResp
 			json.Unmarshal(res.body, &h)
 			addr, kex = a, res.cs.CurveID.String()
-			if res.status == 403 {
-				status = "unpaired on their side"
-			} else {
+			if res.status == 200 {
 				status, ver = "online", h.Version
+			} else {
+				status = fmt.Sprintf("error (HTTP %d)", res.status)
 			}
+		} else if errors.Is(err, errNotPairedThere) || strings.Contains(err.Error(), errNotPairedThere.Error()) {
+			status = "unpaired on their side"
 		} else if strings.Contains(err.Error(), "post-quantum") || strings.Contains(err.Error(), "mismatch") {
 			status = "AUTH FAILED: " + err.Error()
 		}
@@ -218,10 +220,11 @@ func cmdPair(args []string) error {
 		if err := verifyConn(serverML, "server", res.cs, res.sig); err != nil {
 			return fmt.Errorf("NOT paired: %w", err)
 		}
-		cfg = mustConfig()
-		name := sanitizeName(r.Name)
-		addPeer(cfg, name, serverEd, r.MLDSAKey, a)
-		if err := saveConfig(cfg); err != nil {
+		var name string
+		if _, err := updateConfig(func(c *Config) error {
+			name = addPeer(c, sanitizeName(r.Name), serverEd, r.MLDSAKey, a)
+			return nil
+		}); err != nil {
 			return err
 		}
 		fmt.Printf("✓ paired with %s (id %s), key exchange %v\n  try: ttm @%s ls\n", name, fingerprint(serverEd, r.MLDSAKey), res.cs.CurveID, name)
@@ -234,6 +237,7 @@ func cmdUnpair(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: ttm unpair PC")
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	p := cfg.peerByName(args[0])
 	if p == nil {
@@ -259,6 +263,7 @@ func cmdPeer(args []string) error {
 	if len(args) != 3 || args[0] != "addr" {
 		return errors.New("usage: ttm peer addr PC HOST[:PORT]")
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	p := cfg.peerByName(args[1])
 	if p == nil {
@@ -292,13 +297,13 @@ func cmdNet(args []string) error {
 			if err != nil || p < 1 || p > 65535 {
 				return errors.New("bad port")
 			}
-			cfg.Net.Port = p
-			saveConfig(cfg)
+			if _, err := updateConfig(func(c *Config) error { c.Net.Port = p; return nil }); err != nil {
+				return err
+			}
 		}
-		return enableNet(cfg)
+		return enableNet(mustConfig())
 	case "off":
-		cfg.Net.Enabled = false
-		if err := saveConfig(cfg); err != nil {
+		if _, err := updateConfig(func(c *Config) error { c.Net.Enabled = false; return nil }); err != nil {
 			return err
 		}
 		fmt.Println("✓ network off: this computer no longer accepts remote commands")
@@ -312,10 +317,11 @@ func enableNet(cfg *Config) error {
 		return err
 	}
 	if !cfg.Net.Enabled {
-		cfg.Net.Enabled = true
-		if err := saveConfig(cfg); err != nil {
+		c, err := updateConfig(func(c *Config) error { c.Net.Enabled = true; return nil })
+		if err != nil {
 			return err
 		}
+		cfg = c
 		fmt.Printf("✓ network on (port %d): paired computers can manage this one\n", cfg.port())
 	}
 	if daemonPID() == 0 {

@@ -106,11 +106,20 @@ func (c *Config) displayName(h *Host) string {
 var nameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
 func sanitizeName(s string) string {
-	s = strings.Trim(nameRe.ReplaceAllString(s, "-"), "-")
+	s = strings.Trim(nameRe.ReplaceAllString(s, "-"), "-.")
 	if s == "" {
 		s = "project"
 	}
 	return s
+}
+
+// reservedName: names with a meaning of their own on the command line or on disk.
+func reservedName(n string) bool {
+	switch strings.ToLower(n) {
+	case "ttm", "daemon", "all", "_daemon", "launchd", "project":
+		return n != "project" // "project" is only the fallback, still allowed
+	}
+	return strings.HasPrefix(n, "_")
 }
 
 func writeFileAtomic(path string, b []byte, perm os.FileMode) error {
@@ -122,18 +131,33 @@ func writeFileAtomic(path string, b []byte, perm os.FileMode) error {
 		return err
 	}
 	tmp := f.Name()
-	if _, err := f.Write(b); err != nil {
+	fail := func(err error) error {
 		f.Close()
 		os.Remove(tmp)
 		return err
 	}
-	f.Close()
-	os.Chmod(tmp, perm)
-	if err := os.Rename(tmp, path); err != nil {
+	if _, err := f.Write(b); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil { // contents on disk before the rename
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	os.Chmod(tmp, perm)
+	for i := 0; ; i++ {
+		err = os.Rename(tmp, path)
+		if err == nil || i >= 10 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond) // Windows: target briefly open elsewhere
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // ---- runtime state, written by the daemon, read by the CLI ----

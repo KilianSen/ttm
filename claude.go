@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,9 +45,16 @@ func readClaudeJSON() (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read %s (is Claude Code installed and logged in on this PC?): %w", claudeJSONPath(), err)
 	}
+	// UseNumber: keep Claude's numbers exactly (float64 would round large integers
+	// when we write the file back).
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
 	var d map[string]any
-	if err := json.Unmarshal(b, &d); err != nil {
+	if err := dec.Decode(&d); err != nil {
 		return nil, fmt.Errorf("%s: %w", claudeJSONPath(), err)
+	}
+	if d == nil {
+		return nil, fmt.Errorf("%s: not a JSON object", claudeJSONPath())
 	}
 	return d, nil
 }
@@ -61,7 +69,7 @@ func trustedBy(dir string) string {
 	projects, _ := d["projects"].(map[string]any)
 	for p := dir; ; {
 		for _, k := range trustKeys(p) {
-			if e, ok := projects[k].(map[string]any); ok && e["hasTrustDialogAccepted"] == true {
+			if e := projectEntry(projects, k); e != nil && e["hasTrustDialogAccepted"] == true {
 				return p
 			}
 		}
@@ -87,16 +95,21 @@ func trustDir(dir string) error {
 			projects = map[string]any{}
 			d["projects"] = projects
 		}
-		for _, k := range trustKeys(dir) {
-			e, _ := projects[k].(map[string]any)
-			if e == nil {
-				e = map[string]any{}
-				projects[k] = e
-			}
+		k := trustKeys(dir)[len(trustKeys(dir))-1] // Windows: forward slashes, like Claude
+		if e := projectEntry(projects, k); e != nil {
 			e["hasTrustDialogAccepted"] = true
+		} else {
+			projects[k] = map[string]any{"hasTrustDialogAccepted": true}
 		}
-		b, _ := json.MarshalIndent(d, "", "  ")
+		b, err := json.MarshalIndent(d, "", "  ")
+		if err != nil || len(b) < 2 {
+			return fmt.Errorf("refusing to rewrite %s: %v", claudeJSONPath(), err)
+		}
 		if err := writeFileAtomic(claudeJSONPath(), b, 0o600); err != nil {
+			if attempt < 4 {
+				time.Sleep(200 * time.Millisecond) // Windows: file briefly locked by claude
+				continue
+			}
 			return err
 		}
 		// A running Claude process may rewrite the file at the same moment; verify it stuck.
@@ -106,6 +119,35 @@ func trustDir(dir string) error {
 		}
 	}
 	return fmt.Errorf("could not persist trust for %s (Claude kept overwriting %s)", dir, claudeJSONPath())
+}
+
+// projectEntry finds a project's entry; Windows paths compare case-insensitively
+// and with either slash.
+func projectEntry(projects map[string]any, key string) map[string]any {
+	if e, ok := projects[key].(map[string]any); ok {
+		return e
+	}
+	if runtime.GOOS == "windows" {
+		norm := strings.ToLower(filepath.ToSlash(key))
+		for k, v := range projects {
+			if strings.ToLower(filepath.ToSlash(k)) == norm {
+				if e, ok := v.(map[string]any); ok {
+					return e
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func transcriptDir(dir string) string {
+	return filepath.Join(claudeProjectsDir(), projRe.ReplaceAllString(dir, "-"))
+}
+
+// hasTranscripts: any saved conversation for dir (cheap; no parsing).
+func hasTranscripts(dir string) bool {
+	m, _ := filepath.Glob(filepath.Join(transcriptDir(dir), "*.jsonl"))
+	return len(m) > 0
 }
 
 // ---- transcripts (conversation history on disk) ----
@@ -119,7 +161,7 @@ type Transcript struct {
 var projRe = regexp.MustCompile(`[^a-zA-Z0-9]`)
 
 func transcriptsFor(dir string) []Transcript {
-	pdir := filepath.Join(claudeProjectsDir(), projRe.ReplaceAllString(dir, "-"))
+	pdir := transcriptDir(dir)
 	ents, _ := os.ReadDir(pdir)
 	var out []Transcript
 	for _, e := range ents {
@@ -178,9 +220,9 @@ func transcriptTitle(path string) string {
 }
 
 func oneLine(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 70 {
-		s = s[:67] + "..."
+	r := []rune(strings.Join(strings.Fields(s), " "))
+	if len(r) > 70 {
+		return string(r[:67]) + "..."
 	}
-	return s
+	return string(r)
 }

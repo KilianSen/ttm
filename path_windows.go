@@ -11,13 +11,16 @@ import (
 	"unsafe"
 )
 
-// enableVTOutput lets the classic Windows console render the session's escape codes.
-func enableVTOutput() {
+// enableVTOutput lets the classic Windows console render the session's escape
+// codes; the returned func restores the previous console mode.
+func enableVTOutput() func() {
 	h := windows.Handle(os.Stdout.Fd())
 	var mode uint32
-	if windows.GetConsoleMode(h, &mode) == nil {
-		windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING|windows.DISABLE_NEWLINE_AUTO_RETURN)
+	if windows.GetConsoleMode(h, &mode) != nil {
+		return func() {}
 	}
+	windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+	return func() { windows.SetConsoleMode(h, mode) }
 }
 
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`

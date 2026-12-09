@@ -10,6 +10,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -19,9 +20,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	pty "github.com/aymanbagabas/go-pty"
@@ -33,7 +36,6 @@ const (
 	frameResize = 'r'
 	frameExit   = 'x'
 	detachKey   = 0x1d // Ctrl+]
-	replayBytes = 64 << 10
 )
 
 func attachSockPath() string { return filepath.Join(stateDir(), "attach.sock") }
@@ -76,15 +78,18 @@ func resizePayload(cols, rows int) []byte {
 type ptyTap struct {
 	p       pty.Pty
 	mu      sync.Mutex
+	resizeM sync.Mutex // serializes pty resizes
 	clients map[chan []byte]bool
-	recent  []byte // last output, replayed to new viewers before a forced redraw
+	closed  bool          // the session's output ended; new clients get an immediate exit
+	done    chan struct{} // closed when the reader goroutine has finished
 	cols    int
 	rows    int
 }
 
 func newTap(p pty.Pty, logw io.Writer) *ptyTap {
-	t := &ptyTap{p: p, clients: map[chan []byte]bool{}, cols: 120, rows: 40}
+	t := &ptyTap{p: p, clients: map[chan []byte]bool{}, done: make(chan struct{}), cols: 120, rows: 40}
 	go func() {
+		defer close(t.done)
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := p.Read(buf)
@@ -92,10 +97,6 @@ func newTap(p pty.Pty, logw io.Writer) *ptyTap {
 				chunk := append([]byte(nil), buf[:n]...)
 				logw.Write(chunk)
 				t.mu.Lock()
-				t.recent = append(t.recent, chunk...)
-				if len(t.recent) > replayBytes {
-					t.recent = t.recent[len(t.recent)-replayBytes:]
-				}
 				for c := range t.clients {
 					select {
 					case c <- chunk:
@@ -106,6 +107,7 @@ func newTap(p pty.Pty, logw io.Writer) *ptyTap {
 			}
 			if err != nil {
 				t.mu.Lock()
+				t.closed = true
 				for c := range t.clients {
 					close(c)
 				}
@@ -122,6 +124,8 @@ func (t *ptyTap) resize(cols, rows int) {
 	if cols < 20 || rows < 5 || cols > 1000 || rows > 500 {
 		return
 	}
+	t.resizeM.Lock()
+	defer t.resizeM.Unlock()
 	t.mu.Lock()
 	t.cols, t.rows = cols, rows
 	t.mu.Unlock()
@@ -130,6 +134,8 @@ func (t *ptyTap) resize(cols, rows int) {
 
 // redraw nudges the TUI to repaint everything (a size change makes it redraw).
 func (t *ptyTap) redraw() {
+	t.resizeM.Lock()
+	defer t.resizeM.Unlock()
 	t.mu.Lock()
 	c, r := t.cols, t.rows
 	t.mu.Unlock()
@@ -142,7 +148,13 @@ func (t *ptyTap) redraw() {
 func (t *ptyTap) serve(conn io.ReadWriter, interactive bool, cols, rows int) {
 	ch := make(chan []byte, 256)
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		writeFrame(conn, frameExit, []byte("session ended"))
+		return
+	}
 	t.clients[ch] = true
+	first := len(t.clients) == 1
 	t.mu.Unlock()
 	defer func() {
 		t.mu.Lock()
@@ -154,8 +166,10 @@ func (t *ptyTap) serve(conn io.ReadWriter, interactive bool, cols, rows int) {
 	}()
 	if interactive {
 		t.resize(cols, rows)
+		go t.redraw()
+	} else if first {
+		go t.redraw() // first viewer: get a full screen; don't flicker others' sessions
 	}
-	go t.redraw()
 
 	done := make(chan struct{})
 	go func() { // client → session
@@ -222,49 +236,61 @@ func lookupTap(name string) (*ptyTap, error) {
 	return nil, fmt.Errorf("%q is not running right now (see `ttm ls`)", name)
 }
 
-func serveAttachSocket() {
+func serveAttachSocket() net.Listener {
 	p := attachSockPath()
 	os.Remove(p)
 	ln, err := net.Listen("unix", p)
 	if err != nil {
 		log.Printf("attach: cannot listen on %s: %v", p, err)
-		return
+		return nil
 	}
 	os.Chmod(p, 0o600)
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleAttachConn(c)
 		}
-		go func() {
-			defer c.Close()
-			br := bufio.NewReader(c)
-			line, err := br.ReadBytes('\n')
-			if err != nil {
-				return
-			}
-			var req attachReq
-			json.Unmarshal(line, &req)
-			t, err := lookupTap(req.Name)
-			if err != nil {
-				fmt.Fprintf(c, "ERR %s\n", err)
-				return
-			}
-			fmt.Fprint(c, "OK\n")
-			log.Printf("attach: local client on %s (interactive=%v)", req.Name, req.Interactive)
-			t.serve(struct {
-				io.Reader
-				io.Writer
-			}{br, c}, req.Interactive, req.Cols, req.Rows)
-		}()
+	}()
+	return ln
+}
+
+func handleAttachConn(c net.Conn) {
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	br := bufio.NewReader(io.LimitReader(c, 1<<16))
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		return
 	}
+	c.SetReadDeadline(time.Time{})
+	br = bufio.NewReader(io.MultiReader(br, c)) // past the handshake: no size limit
+	var req attachReq
+	json.Unmarshal(line, &req)
+	t, err := lookupTap(req.Name)
+	if err != nil {
+		fmt.Fprintf(c, "ERR %s\n", err)
+		return
+	}
+	fmt.Fprint(c, "OK\n")
+	log.Printf("attach: local client on %s (interactive=%v)", req.Name, req.Interactive)
+	t.serve(struct {
+		io.Reader
+		io.Writer
+	}{br, c}, req.Interactive, req.Cols, req.Rows)
 }
 
 // handleAttach: remote attach over the authenticated connection (mounted in startNet).
 func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
+		ns.unauth.fail()
 		writeJSON(w, 403, map[string]string{"error": err.Error()})
+		return
+	}
+	if !ns.sign(w, r) {
 		return
 	}
 	var req attachReq
@@ -288,6 +314,8 @@ func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	ns.trackHijack(conn, true)
+	defer ns.trackHijack(conn, false)
 	conn.SetDeadline(time.Time{})
 	fmt.Fprintf(brw, "HTTP/1.1 200 OK\r\n%s: %s\r\nContent-Type: application/x-ttm-stream\r\n\r\n", sigHeader, sig)
 	brw.Flush()
@@ -380,9 +408,18 @@ func cmdAttach(args []string, peer string) error {
 	if err != nil {
 		return err
 	}
-	restore := func() { term.Restore(fd, old) }
+	restoreVT := enableVTOutput()
+	var once sync.Once
+	restore := func() {
+		once.Do(func() {
+			// undo modes the session's TUI may have switched on: mouse reporting,
+			// bracketed paste, hidden cursor, alternate screen, colors
+			os.Stdout.WriteString("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25h\x1b[0m")
+			term.Restore(fd, old)
+			restoreVT()
+		})
+	}
 	defer restore()
-	enableVTOutput()
 
 	var wmu sync.Mutex
 	send := func(typ byte, b []byte) error {
@@ -390,7 +427,17 @@ func cmdAttach(args []string, peer string) error {
 		defer wmu.Unlock()
 		return writeFrame(stream, typ, b)
 	}
-	quit := make(chan string, 3)
+	quit := make(chan string, 4)
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, sigHUP)
+	defer signal.Stop(sigs)
+	go func() {
+		if s, ok := <-sigs; ok {
+			quit <- "got " + s.String()
+		}
+	}()
+	stopPoll := make(chan struct{})
+	defer close(stopPoll)
 	go func() { // keyboard
 		buf := make([]byte, 4096)
 		for {
@@ -400,7 +447,7 @@ func cmdAttach(args []string, peer string) error {
 				return
 			}
 			data := buf[:n]
-			if i := indexByte(data, detachKey); i >= 0 {
+			if i := bytes.IndexByte(data, detachKey); i >= 0 {
 				if i > 0 && !view {
 					send(frameData, data[:i])
 				}
@@ -418,7 +465,11 @@ func cmdAttach(args []string, peer string) error {
 	go func() { // window size (polled: works the same on every OS)
 		lc, lr := cols, rows
 		for {
-			time.Sleep(500 * time.Millisecond)
+			select {
+			case <-stopPoll:
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
 			c, r, err := term.GetSize(int(os.Stdout.Fd()))
 			if err == nil && (c != lc || r != lr) {
 				lc, lr = c, r
@@ -448,15 +499,6 @@ func cmdAttach(args []string, peer string) error {
 	restore()
 	fmt.Printf("\r\n[ttm] %s: %s\r\n", where, why)
 	return nil
-}
-
-func indexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
-		}
-	}
-	return -1
 }
 
 // streamPeer opens an authenticated long-lived stream to a paired peer.

@@ -2,15 +2,22 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -24,10 +31,27 @@ const (
 	maxBinarySize = 100 << 20
 )
 
-var httpClient = &http.Client{Timeout: 2 * time.Minute}
+// httpClient only talks HTTPS to GitHub, also across redirects (release
+// downloads redirect to GitHub's asset hosts).
+var httpClient = &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	if len(via) > 5 {
+		return errors.New("too many redirects")
+	}
+	return checkGitHubURL(req.URL)
+}}
+
+func checkGitHubURL(u *url.URL) error {
+	h := strings.ToLower(u.Hostname())
+	if u.Scheme != "https" || !(h == "github.com" || h == "api.github.com" || strings.HasSuffix(h, ".githubusercontent.com")) {
+		return fmt.Errorf("refusing to download from %s", u.Redacted())
+	}
+	return nil
+}
+
+var repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 func (c *Config) repo() string {
-	if c != nil && c.UpdateRepo != "" {
+	if c != nil && c.UpdateRepo != "" && repoRe.MatchString(c.UpdateRepo) {
 		return c.UpdateRepo
 	}
 	return defaultRepo
@@ -59,7 +83,13 @@ func (r *release) asset(name string) string {
 }
 
 func latestRelease(repo string) (*release, error) {
-	req, _ := http.NewRequest("GET", "https://api.github.com/repos/"+repo+"/releases/latest", nil)
+	if !repoRe.MatchString(repo) {
+		return nil, fmt.Errorf("bad update repo %q", repo)
+	}
+	req, err := http.NewRequest("GET", "https://api.github.com/repos/"+repo+"/releases/latest", nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "ttm-updater")
 	if t := os.Getenv("GITHUB_TOKEN"); t != "" {
@@ -120,7 +150,13 @@ func semver(v string) []int {
 }
 
 func download(url string, w io.Writer) error {
-	req, _ := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
+	if err := checkGitHubURL(req.URL); err != nil {
+		return err
+	}
 	req.Header.Set("User-Agent", "ttm-updater")
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -152,19 +188,36 @@ func selfUpdate(cfg *Config, force bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return installRelease(rel, force)
+}
+
+// installRelease replaces the running binary with rel's build for this platform,
+// if it is newer (or always, with force). The release's SHA256SUMS must carry a
+// valid signature from the TTM release key (ed25519 AND ML-DSA-65), and the
+// binary must match its checksum and run, before anything is replaced.
+func installRelease(rel *release, force bool) (string, error) {
 	if !force && !newer(rel.Tag, version) {
 		return "", nil
 	}
-	binURL, sumURL := rel.asset(assetName()), rel.asset("SHA256SUMS")
+	binURL, sumURL, sigURL := rel.asset(assetName()), rel.asset("SHA256SUMS"), rel.asset("SHA256SUMS.sig")
 	if binURL == "" || sumURL == "" {
 		return "", fmt.Errorf("release %s has no %s or SHA256SUMS", rel.Tag, assetName())
 	}
-	var sums strings.Builder
+	if sigURL == "" {
+		return "", fmt.Errorf("release %s is not signed (no SHA256SUMS.sig); not installing it", rel.Tag)
+	}
+	var sums, sig bytes.Buffer
 	if err := download(sumURL, &sums); err != nil {
 		return "", err
 	}
+	if err := download(sigURL, &sig); err != nil {
+		return "", err
+	}
+	if err := verifyRelease(sums.Bytes(), sig.Bytes()); err != nil {
+		return "", fmt.Errorf("release %s: %w; not installing it", rel.Tag, err)
+	}
 	want := ""
-	sc := bufio.NewScanner(strings.NewReader(sums.String()))
+	sc := bufio.NewScanner(bytes.NewReader(sums.Bytes()))
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
 		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == assetName() {
@@ -179,42 +232,79 @@ func selfUpdate(cfg *Config, force bool) (string, error) {
 	if target == "" {
 		return "", fmt.Errorf("cannot locate own binary")
 	}
-	tmp := target + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	f, err := os.CreateTemp(filepath.Dir(target), ".ttm-update-*")
 	if err != nil {
 		return "", err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // no-op once renamed into place
 	h := sha256.New()
 	err = download(binURL, io.MultiWriter(f, h))
 	f.Close()
 	if err != nil {
-		os.Remove(tmp)
 		return "", err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
-		os.Remove(tmp)
 		return "", fmt.Errorf("checksum mismatch for %s: got %s, want %s", assetName(), got, want)
 	}
+	os.Chmod(tmp, 0o755)
 	// make sure the new binary actually runs on this machine before swapping
 	if out, err := quiet(exec.Command(tmp, "version")).Output(); err != nil || !strings.HasPrefix(string(out), "ttm ") {
-		os.Remove(tmp)
 		return "", fmt.Errorf("downloaded binary does not run: %v", err)
 	}
-	if runtime.GOOS == "windows" {
-		os.Remove(target + ".old")
-		if err := os.Rename(target, target+".old"); err != nil {
-			os.Remove(tmp)
-			return "", err
-		}
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		if runtime.GOOS == "windows" {
-			os.Rename(target+".old", target)
-		}
-		os.Remove(tmp)
+	if err := replaceBinary(tmp, target); err != nil {
 		return "", err
 	}
 	return strings.TrimPrefix(rel.Tag, "v"), nil
+}
+
+// replaceBinary moves src over dst. Windows can't overwrite a running exe but
+// can rename it away, so the old one goes to dst.old (removed at next start).
+func replaceBinary(src, dst string) error {
+	if runtime.GOOS == "windows" {
+		os.Remove(dst + ".old")
+		if err := os.Rename(dst, dst+".old"); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.Rename(src, dst); err != nil {
+		if runtime.GOOS == "windows" {
+			os.Rename(dst+".old", dst) // roll back
+		}
+		return err
+	}
+	return nil
+}
+
+// verifyRelease checks the hybrid release signature over SHA256SUMS.
+func verifyRelease(sums, sigJSON []byte) error {
+	return verifyReleaseWith(releaseKeyEd25519, releaseKeyMLDSA65, sums, sigJSON)
+}
+
+func verifyReleaseWith(edKey, mlKey string, sums, sigJSON []byte) error {
+	edPub, err1 := base64.StdEncoding.DecodeString(edKey)
+	mlRaw, err2 := base64.StdEncoding.DecodeString(mlKey)
+	if err1 != nil || err2 != nil || len(edPub) != ed25519.PublicKeySize || len(mlRaw) == 0 {
+		return errors.New("this build has no release key, so it can't verify updates")
+	}
+	mlPub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), mlRaw)
+	if err != nil {
+		return err
+	}
+	var sig struct {
+		Ed25519 []byte `json:"ed25519"`
+		MLDSA65 []byte `json:"mldsa65"`
+	}
+	if err := json.Unmarshal(sigJSON, &sig); err != nil {
+		return errors.New("malformed signature file")
+	}
+	if !ed25519.Verify(edPub, append([]byte(releaseSigContext+":"), sums...), sig.Ed25519) {
+		return errors.New("ed25519 release signature invalid")
+	}
+	if mldsa.Verify(mlPub, sums, sig.MLDSA65, &mldsa.Options{Context: releaseSigContext}) != nil {
+		return errors.New("ML-DSA release signature invalid")
+	}
+	return nil
 }
 
 // underServiceManager: systemd / launchd restart us when we exit.
@@ -247,7 +337,7 @@ func cmdUpdate(args []string) error {
 		fmt.Println("✓ up to date")
 		return nil
 	}
-	nv, err := selfUpdate(cfg, force)
+	nv, err := installRelease(rel, force)
 	if err != nil {
 		return err
 	}
@@ -264,6 +354,7 @@ func cmdAutoUpdate(args []string) error {
 	if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
 		return fmt.Errorf("usage: ttm autoupdate on|off")
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	cfg.NoAutoUpdate = args[0] == "off"
 	if err := saveConfig(cfg); err != nil {

@@ -20,6 +20,9 @@ func childSysProcAttr() *syscall.SysProcAttr {
 }
 
 func procAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		return false
@@ -33,16 +36,23 @@ func procAlive(pid int) bool {
 }
 
 func procLooksLikeClaude(pid int) bool {
-	out, err := exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH").Output()
+	if pid <= 0 {
+		return false
+	}
+	out, err := quiet(exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH")).Output()
 	return err == nil && strings.Contains(strings.ToLower(string(out)), "claude")
 }
 
-// Windows has no SIGINT for windowless processes: try a polite taskkill, then force the tree.
+// Windows has no SIGINT for windowless processes. Ask politely first (only that
+// process, so sessions it spawned aren't taken down with it); force the process
+// tree only if it is still alive after the grace period.
 func procStop(pid int, grace time.Duration) {
 	if pid <= 0 {
 		return
 	}
-	quiet(exec.Command("taskkill", "/T", "/PID", strconv.Itoa(pid))).Run()
+	if quiet(exec.Command("taskkill", "/PID", strconv.Itoa(pid))).Run() != nil {
+		grace = min(grace, 3*time.Second) // a windowless process can't take the polite request
+	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if !procAlive(pid) {
@@ -61,8 +71,11 @@ func quiet(c *exec.Cmd) *exec.Cmd {
 func detachDaemon(exe string) error {
 	cmd := exec.Command(exe, "daemon")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true,
-		CreationFlags: createNoWindow | windows.CREATE_NEW_PROCESS_GROUP | 0x00000008 /* DETACHED_PROCESS */}
-	return cmd.Start()
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | 0x00000008 /* DETACHED_PROCESS */}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 // listProcs via a toolhelp snapshot: pid, parent and exe name (Windows doesn't
@@ -85,3 +98,5 @@ func listProcs() []procEntry {
 func procCwd(pid int) string { return "" }
 
 func procTerminate(pid int, grace time.Duration) { procStop(pid, grace) }
+
+const sigHUP = syscall.Signal(0x1) // SIGHUP; Windows delivers only os.Interrupt in practice

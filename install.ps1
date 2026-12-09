@@ -4,7 +4,9 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads in PS 5.1 very slow
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $repo = if ($env:TTM_REPO) { $env:TTM_REPO } else { "KilianSen/ttm" }
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
+# a 32-bit PowerShell on 64-bit Windows reports x86; the real architecture is in PROCESSOR_ARCHITEW6432
+$procArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$arch = if ($procArch -eq "ARM64") { "arm64" } else { "amd64" }
 $name = "ttm-windows-$arch.exe"
 $base = "https://github.com/$repo/releases/latest/download"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ttm-" + [guid]::NewGuid())
@@ -19,6 +21,13 @@ try {
   if (-not $line) { throw "SHA256SUMS has no entry for $name" }
   $want = ($line.Trim() -split "\s+")[0].ToLower()
   $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-  if ($want -ne $got) { throw "checksum mismatch for $name (expected $want, got $got)" }
+  if (-not $want -or $want -ne $got) { throw "checksum mismatch for $name (expected $want, got $got)" }
   & $exe install @args
-} finally { Remove-Item -Recurse -Force $tmp }
+  if ($LASTEXITCODE -ne 0) { throw "ttm install failed" }
+  # make `ttm` usable in this window right away (new windows get it from the user PATH)
+  $dir = Join-Path $env:LOCALAPPDATA "Programs\ttm"
+  if (($env:PATH -split ";") -notcontains $dir) { $env:PATH = "$env:PATH;$dir" }
+} finally {
+  # antivirus may still hold the downloaded exe; a leftover temp folder is harmless
+  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}

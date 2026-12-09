@@ -42,7 +42,7 @@ type runner struct {
 }
 
 type daemon struct {
-	mu       sync.Mutex
+	lock     *fileLock
 	cfg      *Config
 	cfgSum   [32]byte
 	runners  map[string]*runner
@@ -79,66 +79,87 @@ func runDaemon() error {
 	}
 	os.MkdirAll(logDir(), 0o700)
 	os.MkdirAll(requestDir(), 0o700)
-	if pid := daemonPID(); pid != 0 && pid != os.Getpid() {
-		return fmt.Errorf("daemon already running (pid %d)", pid)
+	// Singleton: an OS lock held for the daemon's lifetime (released by the OS on
+	// crash, so no stale-pidfile or recycled-pid problems).
+	lock, err := waitLock(daemonLockPath(), 3*time.Second) // a CLI may be probing it for a moment
+	if err != nil {
+		return fmt.Errorf("daemon already running (pid %d)", daemonPIDFile())
 	}
+	d := &daemon{runners: map[string]*runner{}, failures: map[string]int{}, state: loadState(), self: selfPath(), lock: lock}
+	defer d.lock.Unlock()
 	os.WriteFile(pidPath(), []byte(strconv.Itoa(os.Getpid())), 0o600)
-	defer os.Remove(pidPath())
+	defer removePidIfOurs()
 
 	lf, _ := openCappedLog(daemonLog())
 	if lf != nil {
 		log.SetOutput(io.MultiWriter(os.Stderr, lf))
+		defer lf.Close()
 	}
 	if runtime.GOOS == "windows" {
 		os.Remove(selfPath() + ".old") // left over from a previous update
 	}
 	log.Printf("ttm %s daemon starting, pid %d, config %s", version, os.Getpid(), configPath())
-	d := &daemon{runners: map[string]*runner{}, failures: map[string]int{}, state: loadState(), self: selfPath()}
 	d.reloadConfig()
 	d.adoptOrStop()
 	d.state.DaemonPID = os.Getpid()
 	nextCheck := time.Now().Add(firstCheckIn)
-	go serveAttachSocket()
+	sockLn := serveAttachSocket()
+	defer func() {
+		if sockLn != nil {
+			sockLn.Close()
+			os.Remove(attachSockPath())
+		}
+	}()
+	updated := make(chan string, 1) // auto-update runs in the background, never blocking the loop
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	t := time.NewTicker(tick)
 	defer t.Stop()
+	shutdown := func(why string) error {
+		log.Printf("%s, stopping all sessions gracefully", why)
+		if d.net != nil {
+			d.net.Close()
+		}
+		d.stopAll()
+		d.writeState()
+		return nil
+	}
 	for {
 		switch d.reconcile() {
 		case "stop":
-			log.Printf("shutdown requested, stopping all sessions gracefully")
-			d.stopAll()
-			d.writeState()
-			if d.net != nil {
-				d.net.Close()
-			}
-			return nil
+			return shutdown("shutdown requested")
 		case "reexec":
 			return d.reexec()
 		}
 		if time.Now().After(nextCheck) {
 			nextCheck = time.Now().Add(updateEvery)
 			if d.cfg != nil && !d.cfg.NoAutoUpdate && semver(version) != nil {
-				if nv, err := selfUpdate(d.cfg, false); err != nil {
-					log.Printf("update check failed: %v", err)
-				} else if nv != "" {
-					log.Printf("updated %s → %s", version, nv)
-					return d.reexec()
-				}
+				cfg := d.cfg
+				go func() {
+					nv, err := selfUpdate(cfg, false)
+					if err != nil {
+						log.Printf("update check failed: %v", err)
+					} else if nv != "" {
+						updated <- nv
+					}
+				}()
 			}
 		}
 		select {
+		case nv := <-updated:
+			log.Printf("updated %s → %s", version, nv)
+			return d.reexec()
 		case s := <-sig:
-			log.Printf("got %v, stopping all sessions gracefully", s)
-			d.stopAll()
-			d.writeState()
-			if d.net != nil {
-				d.net.Close()
-			}
-			return nil
+			return shutdown(fmt.Sprintf("got %v", s))
 		case <-t.C:
 		}
+	}
+}
+
+func removePidIfOurs() {
+	if daemonPIDFile() == os.Getpid() {
+		os.Remove(pidPath())
 	}
 }
 
@@ -191,11 +212,13 @@ func (d *daemon) reexec() error {
 	if d.net != nil {
 		d.net.Close()
 	}
-	os.Remove(pidPath())
 	if underServiceManager() {
 		log.Printf("handing over: exiting so the service manager starts the new version")
 		return nil
 	}
+	// release the singleton lock and pidfile first, so the new daemon can take them
+	removePidIfOurs()
+	d.lock.Unlock()
 	log.Printf("handing over: starting new daemon from %s", d.self)
 	return detachDaemon(d.self)
 }
@@ -343,8 +366,8 @@ func (d *daemon) handleRequests() (action string) {
 			}
 			continue
 		}
-		name, verb, ok := strings.Cut(e.Name(), ".")
-		if !ok || verb != "restart" {
+		name, ok := strings.CutSuffix(e.Name(), ".restart")
+		if !ok || name == "" {
 			continue
 		}
 		if r := d.runners[name]; r != nil {
@@ -375,7 +398,7 @@ func claudeArgs(c *Config, h *Host) []string {
 	if h.Mode == "session" {
 		if h.Session != "" {
 			a = append(a, "--resume", h.Session)
-		} else if len(transcriptsFor(h.Dir)) > 0 {
+		} else if hasTranscripts(h.Dir) {
 			a = append(a, "--continue") // terminal host: carry on with its conversation
 		}
 		a = append(a, "--remote-control", name)
@@ -439,6 +462,10 @@ func (d *daemon) start(c *Config, h *Host) (*runner, error) {
 			r.exitMsg = exitString(err)
 			taps.CompareAndDelete(h.Name, tap)
 			p.Close()
+			select { // let the tap finish draining before the log closes
+			case <-tap.done:
+			case <-time.After(5 * time.Second):
+			}
 			logw.Close()
 			close(r.done)
 		}()
@@ -475,7 +502,11 @@ func exitString(err error) string {
 // so the sessions reconnect on the next start), then kills after a grace period.
 func (d *daemon) stop(r *runner) {
 	r.stopped = true
-	procStop(r.pid, stopGrace)
+	if r.host.Mode == "session" {
+		procTerminate(r.pid, stopGrace) // interactive claude treats SIGINT as "clear input"
+	} else {
+		procStop(r.pid, stopGrace)
+	}
 	select {
 	case <-r.done:
 	case <-time.After(stopGrace + 5*time.Second):
@@ -503,25 +534,36 @@ func (d *daemon) writeState() {
 	writeFileAtomic(statePath(), b, 0o600)
 }
 
-// daemonPID returns the pid of a live daemon, or 0.
+// daemonPID returns the pid of the running daemon, or 0 if none holds the lock.
 func daemonPID() int {
+	l, err := tryLock(daemonLockPath())
+	if err == nil {
+		l.Unlock()
+		return 0
+	}
+	if pid := daemonPIDFile(); pid > 0 {
+		return pid
+	}
+	return -1 // running, pid unknown (starting up)
+}
+
+func daemonPIDFile() int {
 	b, err := os.ReadFile(pidPath())
 	if err != nil {
 		return 0
 	}
 	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	if pid > 0 && procAlive(pid) {
-		return pid
-	}
-	return 0
+	return pid
 }
 
 // ---- log file that rotates once it gets big ----
 
 type cappedLog struct {
-	f    *os.File
-	path string
-	n    int64
+	mu     sync.Mutex
+	f      *os.File
+	path   string
+	n      int64
+	closed bool
 }
 
 func openCappedLog(path string) (*cappedLog, error) {
@@ -530,16 +572,25 @@ func openCappedLog(path string) (*cappedLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, _ := f.Stat()
-	return &cappedLog{f: f, path: path, n: st.Size()}, nil
+	var n int64
+	if st, err := f.Stat(); err == nil {
+		n = st.Size()
+	}
+	return &cappedLog{f: f, path: path, n: n}, nil
 }
 
 func (l *cappedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.f == nil {
+		return 0, os.ErrClosed
+	}
 	if l.n+int64(len(p)) > maxLogBytes {
 		l.f.Close()
 		os.Rename(l.path, l.path+".1")
 		f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
+			l.f = nil
 			return 0, err
 		}
 		l.f, l.n = f, 0
@@ -549,10 +600,22 @@ func (l *cappedLog) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (l *cappedLog) Close() error { return l.f.Close() }
+func (l *cappedLog) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.f == nil {
+		l.closed = true
+		return nil
+	}
+	l.closed = true
+	return l.f.Close()
+}
 
 // tailFile returns roughly the last n lines of a file, with terminal escape codes removed.
 func tailFile(path string, n int) string {
+	if n <= 0 {
+		n = 40
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return ""

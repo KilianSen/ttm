@@ -35,7 +35,9 @@ The installer verifies the SHA256 checksum, copies `ttm` into `~/.local/bin` (`%
 
 ## Updates
 
-The daemon checks GitHub releases every 6 hours and updates itself (checksum verified, test-run before swapping). Server-mode sessions **stay connected** through an update: the new daemon adopts the running `claude` processes. Pinned conversations (`ttm resume`) restart and resume automatically. You can also run `ttm update`, or tell the control session "update ttm". Turn it off per PC with `ttm autoupdate off`.
+The daemon checks GitHub releases every 6 hours and updates itself. A release is installed only if its `SHA256SUMS` carries valid **ed25519 and ML-DSA-65 signatures** from the TTM release key (public keys are built into `release_keys.go`; the private key exists only as the `TTM_SIGNING_SEED` secret of the release workflow). Downloads go over HTTPS to GitHub only, the binary must match its checksum, and it must run before it replaces the old one. Server-mode sessions **stay connected** through an update: the new daemon adopts the running `claude` processes. Pinned conversations (`ttm resume`) restart and resume automatically. You can also run `ttm update`, or tell the control session "update ttm". Turn it off per PC with `ttm autoupdate off`.
+
+The install scripts check the SHA-256 checksum over HTTPS. They don't check the signature: the first install trusts GitHub, and every update after that is verified.
 
 To release a new version, push a tag: `git tag v0.2.0 && git push --tags`. The GitHub Actions workflow builds all six binaries along with `SHA256SUMS` and the install scripts.
 
@@ -88,7 +90,7 @@ ttm peer addr A 100.64.0.5        # computers on other networks, e.g. over Tails
   - *Authentication, which needs both checks to pass:* each computer has an **ed25519** key, used for the TLS certificates and pinned at pairing, plus an **ML-DSA-65** key (FIPS 204). On every connection each side signs that connection's TLS exporter value with ML-DSA, and the other side verifies it against the pinned key. An attacker would have to break both. There is no CA and no shared secret.
   - *Pairing:* the code is 60 bits, works once and expires after 10 minutes. Both sides prove they know it with an HMAC over all four public keys as seen on that connection, so a machine in the middle can't pair itself in. A wrong code uses the code up. HMAC with a secret code is not weakened by quantum computers.
   - Everything uses Go's standard library: `crypto/tls`, `crypto/mlkem` (inside TLS) and `crypto/mldsa`.
-- **What a paired computer can run:** ls, add, rm, start, stop, restart, logs, trust, sessions, resume, doctor, update and version. It cannot run install, uninstall, pair or unpair, and it cannot chain `@` commands. Every remote command is logged on the target computer (`ttm logs daemon`).
+- **What a paired computer can run:** ls, add, rm, start, stop, restart, logs (not `-f`), trust, sessions, resume, adopt, doctor, update, autoupdate and version, plus `attach` to terminal sessions. It cannot run install, uninstall, pair, unpair or net, and it cannot chain `@` commands. Every remote command and every attach is logged on the target computer (`ttm logs daemon`). Remote command output is capped at 1 MiB, with at most 4 running at once. Failed authentication attempts are rate limited, and no signature work happens until a peer is authenticated.
 - **Off by default.** Nothing listens until you pair or run `ttm net on`. It uses TCP port 47821 (`ttm net on --port N` to change it) plus mDNS on UDP 5353.
 - **Windows:** the first time TTM listens, Windows Firewall asks whether to allow it. Allow it on private networks, which needs admin once.
 
@@ -115,6 +117,14 @@ for t in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64 windows
   GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags="-s -w" -o dist/ttm-${t%/*}-${t#*/}$([ ${t%/*} = windows ] && echo .exe) .
 done
 ```
+
+## Control session permissions
+
+The control session runs read-only commands (`ls`, `logs`, `sessions`, `peers`, `doctor`, `version`, `adopt --list`, `update --check`) without asking. Anything that changes this or another computer, such as `add`, `trust`, `rm`, `adopt`, `pair`, `net` or `@PC …`, shows a permission prompt in the app. That way a confused or prompt-injected session can't act alone.
+
+## Development
+
+`go test -race ./...` runs the unit tests plus an end-to-end test (`e2e_test.go`). The end-to-end test builds `ttm`, starts two daemons on loopback and checks pairing, wrong codes, impostors, unpairing and the remote command allowlist. CI runs the tests on Linux, macOS and Windows before every release.
 
 ## Known limits
 

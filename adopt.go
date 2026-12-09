@@ -159,8 +159,12 @@ func findAdoptable() []adoptable {
 		if c.Kind != "interactive" {
 			continue
 		}
+		var started time.Time
+		if c.StartedMS > 0 {
+			started = time.UnixMilli(c.StartedMS)
+		}
 		out = append(out, adoptable{PID: c.PID, Kind: "terminal", Dir: c.Cwd, Name: c.Name, Session: c.SessionID,
-			Started: time.UnixMilli(c.StartedMS)})
+			Started: started})
 	}
 	for _, s := range servers {
 		if s.Dir == "" {
@@ -232,7 +236,8 @@ func cmdAdopt(args []string) error {
 	if a == nil {
 		return fmt.Errorf("pid %d is not an adoptable Claude process (see `ttm adopt --list`)", pid)
 	}
-	cfg := mustConfig()
+	var cfg *Config
+	cfg = mustConfig()
 	n := name
 	if n == "" {
 		n = filepath.Base(a.Dir)
@@ -259,6 +264,18 @@ func cmdAdopt(args []string) error {
 		}
 	}
 
+	if reservedName(n) {
+		return fmt.Errorf("%q is a reserved name; use --name", n)
+	}
+	for _, x := range cfg.Hosts {
+		if a.Kind == "server" && x.Dir == a.Dir && x.Mode == "server" {
+			return fmt.Errorf("%s is already hosted by TTM as %q; stop pid %d instead of adopting it", a.Dir, x.Name, pid)
+		}
+	}
+	// the user may have taken a while to confirm: make sure it's still the same process
+	if !procAlive(pid) || !procLooksLikeClaude(pid) {
+		return fmt.Errorf("pid %d is no longer the Claude process that was listed; nothing done", pid)
+	}
 	h := &Host{Name: n, Dir: a.Dir}
 	if a.Kind == "terminal" {
 		h.Mode, h.Session = "session", a.Session
@@ -283,9 +300,14 @@ func cmdAdopt(args []string) error {
 	if procAlive(pid) {
 		return fmt.Errorf("pid %d did not exit; nothing adopted", pid)
 	}
-	cfg = mustConfig()
-	cfg.Hosts = append(cfg.Hosts, h)
-	if err := saveConfig(cfg); err != nil {
+	cfg, err = updateConfig(func(c *Config) error {
+		if c.host(h.Name) != nil {
+			return fmt.Errorf("a host named %q appeared meanwhile; process %d was stopped but not adopted: `ttm add`/`ttm resume` it under another name", h.Name, pid)
+		}
+		c.Hosts = append(c.Hosts, h)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	fmt.Printf("✓ adopted as %q (%s) → appears in the app as %s\n", n, map[string]string{"session": "pinned, attachable", "server": "server"}[h.Mode], cfg.displayName(h))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,8 @@ import (
 )
 
 const serviceLabel = "com.ttm.daemon"
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // installedBinPath: where `ttm install` copies itself.
 func installedBinPath() string {
@@ -45,22 +48,21 @@ func copySelf(dst string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".new"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.CreateTemp(filepath.Dir(dst), ".ttm-install-*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	tmp := out.Name()
+	defer os.Remove(tmp) // no-op once renamed into place
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
-	out.Close()
-	if runtime.GOOS == "windows" {
-		// a running exe can't be overwritten, but it can be renamed away
-		os.Remove(dst + ".old")
-		os.Rename(dst, dst+".old")
-	}
-	return os.Rename(tmp, dst)
+	os.Chmod(tmp, 0o755)
+	return replaceBinary(tmp, dst)
 }
 
 // ---- service registration ----
@@ -103,7 +105,7 @@ TimeoutStopSec=40
 %s
 [Install]
 WantedBy=default.target
-`, bin, envLines.String())
+`, strconv.Quote(bin), envLines.String())
 	if err := writeFileAtomic(unit, []byte(content), 0o644); err != nil {
 		return "", err
 	}
@@ -114,7 +116,10 @@ WantedBy=default.target
 	}
 	msg := "systemd user service ttm.service (enabled, running)"
 	// Without lingering, user services only start once you log in.
-	u, _ := user.Current()
+	u, err := user.Current()
+	if err != nil {
+		return msg + "\n  ! could not look up your user name to enable linger: " + err.Error(), nil
+	}
 	if out, _ := exec.Command("loginctl", "show-user", u.Username, "-p", "Linger").Output(); !strings.Contains(string(out), "yes") {
 		if exec.Command("loginctl", "enable-linger", u.Username).Run() == nil {
 			msg += "; enabled linger so it starts at boot without logging in"
@@ -126,9 +131,9 @@ WantedBy=default.target
 }
 
 func registerCron(bin string) (string, error) {
-	line := "@reboot " + bin + " daemon >/dev/null 2>&1"
+	line := "@reboot " + shellQuote(bin) + " daemon >/dev/null 2>&1 # ttm-autostart"
 	cur, _ := exec.Command("crontab", "-l").Output()
-	if !strings.Contains(string(cur), bin+" daemon") {
+	if !strings.Contains(string(cur), "# ttm-autostart") {
 		c := exec.Command("crontab", "-")
 		c.Stdin = strings.NewReader(strings.TrimRight(string(cur), "\n") + "\n" + line + "\n")
 		if out, err := c.CombinedOutput(); err != nil {
@@ -205,15 +210,15 @@ func unregisterService() {
 		h, _ := os.UserHomeDir()
 		os.Remove(filepath.Join(h, ".config", "systemd", "user", "ttm.service"))
 		exec.Command("systemctl", "--user", "daemon-reload").Run()
-		if cur, err := exec.Command("crontab", "-l").Output(); err == nil && strings.Contains(string(cur), "ttm daemon") {
+		if cur, err := exec.Command("crontab", "-l").Output(); err == nil && strings.Contains(string(cur), "# ttm-autostart") {
 			var keep []string
-			for _, l := range strings.Split(string(cur), "\n") {
-				if !strings.Contains(l, "ttm daemon") {
+			for _, l := range strings.Split(strings.TrimRight(string(cur), "\n"), "\n") {
+				if !strings.Contains(l, "# ttm-autostart") {
 					keep = append(keep, l)
 				}
 			}
 			c := exec.Command("crontab", "-")
-			c.Stdin = strings.NewReader(strings.Join(keep, "\n"))
+			c.Stdin = strings.NewReader(strings.Join(keep, "\n") + "\n")
 			c.Run()
 		}
 	case "darwin":
@@ -258,18 +263,20 @@ func writeControlDir(bin string) error {
 	if err := os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte(md), 0o600); err != nil {
 		return err
 	}
-	slash := filepath.ToSlash(bin)
-	settings := fmt.Sprintf(`{
-  "permissions": {
-    "allow": [
-      "Bash(ttm:*)",
-      "Bash(ttm *)",
-      "Bash(%s:*)",
-      "Bash(%s *)"
-    ]
-  }
-}
-`, slash, slash)
+	// Only read-only commands run without asking. Anything that changes this or
+	// another computer (add, trust, rm, adopt, pair, @PC ...) shows a permission
+	// prompt in the app, so a confused or prompt-injected session can't act alone.
+	var allow []string
+	for _, prog := range []string{"ttm", filepath.ToSlash(bin)} {
+		for _, sub := range []string{"ls", "logs", "sessions", "peers", "doctor", "version", "adopt --list", "update --check"} {
+			allow = append(allow, fmt.Sprintf("Bash(%s %s:*)", prog, sub))
+		}
+	}
+	b, err := json.MarshalIndent(map[string]any{"permissions": map[string]any{"allow": allow}}, "", "  ")
+	if err != nil {
+		return err
+	}
+	settings := string(b) + "\n"
 	return os.WriteFile(filepath.Join(dir, ".claude", "settings.json"), []byte(settings), 0o600)
 }
 
@@ -313,6 +320,10 @@ shows up within a few seconds.
 Note: ` + "`ttm attach`" + ` needs a real keyboard/terminal, so you can't use it yourself; tell
 the user to run ` + "`ttm attach NAME`" + ` (or ` + "`ttm @PC attach NAME`" + `) in their own terminal.
 To see what a terminal/pinned session is doing, use ` + "`ttm logs NAME`" + `.
+
+Read-only commands (ls, logs, sessions, peers, doctor, version, adopt --list,
+update --check) run without asking; anything that changes a computer shows the user
+a permission prompt in the app. That's intended: say what you're about to do first.
 
 ## Rules
 

@@ -87,11 +87,14 @@ func main() {
 		unregisterService()
 		fmt.Println("autostart removed and daemon stopped; config kept in", configDir())
 	case "daemon":
-		if len(args) > 0 && args[0] == "--detach" {
+		switch {
+		case len(args) == 1 && args[0] == "--detach":
 			exe, _ := os.Executable()
 			err = detachDaemon(exe)
-		} else {
+		case len(args) == 0:
 			err = runDaemon()
+		default:
+			err = errors.New("usage: ttm daemon [--detach]")
 		}
 	case "add":
 		err = cmdAdd(args)
@@ -148,14 +151,20 @@ func main() {
 // parse lets flags appear before or after positional arguments.
 func parse(fs *flag.FlagSet, args []string) []string {
 	fs.SetOutput(os.Stderr)
-	var pos []string
+	var pos, rest []string
+	for i, a := range args { // everything after "--" is positional
+		if a == "--" {
+			args, rest = args[:i], args[i+1:]
+			break
+		}
+	}
 	for {
 		if err := fs.Parse(args); err != nil {
 			os.Exit(2)
 		}
 		args = fs.Args()
 		if len(args) == 0 {
-			return pos
+			return append(pos, rest...)
 		}
 		pos = append(pos, args[0])
 		args = args[1:]
@@ -201,9 +210,12 @@ func cmdInstall(args []string) error {
 	}
 	fmt.Println("✓ installed", bin)
 
+	defer lockConfigCmd()()
 	cfg, err := loadConfig()
-	if err != nil {
+	if _, statErr := os.Stat(configPath()); os.IsNotExist(statErr) {
 		cfg = &Config{}
+	} else if err != nil {
+		return fmt.Errorf("existing config is unreadable, not overwriting it: %w", err)
 	}
 	cfg.Claude = claude
 	if *prefix != "" {
@@ -284,14 +296,15 @@ func cmdAdd(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	n := *name
 	if n == "" {
 		n = filepath.Base(dir)
 	}
 	n = sanitizeName(n)
-	if n == "ttm" {
-		return errors.New(`"ttm" is reserved for the control session; pick another --name`)
+	if reservedName(n) {
+		return fmt.Errorf("%q is a reserved name; pick another --name", n)
 	}
 	for _, h := range cfg.Hosts {
 		if h.Dir == dir && h.Mode == "server" && !*terminal {
@@ -326,6 +339,7 @@ func cmdRm(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: ttm rm NAME")
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	h := cfg.host(args[0])
 	if h == nil {
@@ -368,6 +382,7 @@ func cmdEnable(args []string, on bool) error {
 	if len(args) != 1 {
 		return errors.New("usage: ttm start|stop NAME|all")
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	hs, err := selectHosts(cfg, args[0])
 	if err != nil {
@@ -500,9 +515,21 @@ func cmdLogs(args []string) error {
 	if len(pos) != 1 {
 		return errors.New("usage: ttm logs NAME|daemon [-n LINES]")
 	}
-	p := hostLog(pos[0])
+	if *n <= 0 {
+		*n = 40
+	}
+	if *follow && os.Getenv("TTM_REMOTE_FROM") != "" {
+		return errors.New("logs -f can't be used remotely; run it on that computer (or `ttm @PC logs NAME` repeatedly)")
+	}
+	var p string
 	if pos[0] == "daemon" {
 		p = daemonLog()
+	} else {
+		cfg := mustConfig()
+		if cfg.host(pos[0]) == nil && !validLogName(pos[0]) {
+			return fmt.Errorf("no host %q (see `ttm ls`)", pos[0])
+		}
+		p = hostLog(pos[0])
 	}
 	out := tailFile(p, *n)
 	if out == "" && !*follow {
@@ -539,6 +566,12 @@ func cmdLogs(args []string) error {
 			os.Stdout.WriteString(stripANSI(string(b[:nr])))
 		}
 	}
+}
+
+// validLogName: a removed host's log may still be read, but only plain names
+// inside the log directory (never paths).
+func validLogName(n string) bool {
+	return n != "" && n == sanitizeName(n) && !strings.ContainsAny(n, `/\`) && n != "." && n != ".."
 }
 
 func cmdTrust(args []string) error {
@@ -600,6 +633,7 @@ func cmdResume(args []string) error {
 	if len(pos) < 1 || len(pos) > 2 {
 		return errors.New("usage: ttm resume NAME|DIR [SESSION_ID|latest] [--as NEWNAME]")
 	}
+	defer lockConfigCmd()()
 	cfg := mustConfig()
 	dir, src, err := dirFor(cfg, pos[0])
 	if err != nil {
@@ -628,7 +662,7 @@ func cmdResume(args []string) error {
 	}
 	n := *as
 	if n == "" {
-		n = base + "-" + id[:8]
+		n = base + "-" + id[:min(8, len(id))]
 	}
 	n = sanitizeName(n)
 	if cfg.host(n) != nil {
@@ -652,13 +686,21 @@ func cmdResume(args []string) error {
 }
 
 func cmdDoctor() error {
+	failed := 0
 	ok := func(good bool, msg string) {
 		mark := "✓"
 		if !good {
 			mark = "✗"
+			failed++
 		}
 		fmt.Println(mark, msg)
 	}
+	defer func() {
+		if failed > 0 {
+			fmt.Fprintf(os.Stderr, "%d check(s) failed\n", failed)
+			os.Exit(1)
+		}
+	}()
 	cfg, err := loadConfig()
 	ok(err == nil, "config "+configPath())
 	if err != nil {
