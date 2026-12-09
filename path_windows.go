@@ -1,0 +1,46 @@
+//go:build windows
+
+package main
+
+import (
+	"strings"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"unsafe"
+)
+
+// addToUserPath appends dir to the user's PATH (HKCU\Environment) if missing.
+func addToUserPath(dir string) error {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	cur, typ, err := k.GetStringValue("Path")
+	if err != nil && err != registry.ErrNotExist {
+		return err
+	}
+	for _, p := range strings.Split(cur, ";") {
+		if strings.EqualFold(strings.TrimRight(p, `\`), strings.TrimRight(dir, `\`)) {
+			return nil
+		}
+	}
+	nv := dir
+	if cur != "" {
+		nv = strings.TrimRight(cur, ";") + ";" + dir
+	}
+	if typ == registry.EXPAND_SZ || err == registry.ErrNotExist {
+		err = k.SetExpandStringValue("Path", nv)
+	} else {
+		err = k.SetStringValue("Path", nv)
+	}
+	if err != nil {
+		return err
+	}
+	// tell running programs (Explorer) that the environment changed
+	env, _ := windows.UTF16PtrFromString("Environment")
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	user32.NewProc("SendMessageTimeoutW").Call(0xffff, 0x001A, 0, uintptr(unsafe.Pointer(env)), 0x0002, 5000, 0)
+	return nil
+}
