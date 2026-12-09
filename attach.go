@@ -558,7 +558,7 @@ func streamPeer(cfg *Config, p *Peer, found []discovered, path string, in any) (
 	}
 	var lastErr error
 	for _, a := range peerAddrs(p, found) {
-		conn, br, err := peerCall{id: id, name: cfg.Prefix, addr: a, wantEd: ed, serverML: ml}.stream(path, in)
+		conn, br, err := peerCall{id: id, name: cfg.Prefix, addr: a, wantCl: ed, serverML: ml}.stream(path, in)
 		if err == nil {
 			rememberAddr(p.PubKey, a)
 		}

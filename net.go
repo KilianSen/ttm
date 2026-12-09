@@ -6,14 +6,14 @@ package main
 // (X25519MLKEM768 / SecP384r1MLKEM1024). Classic-only handshakes are refused.
 //
 // Authentication (hybrid, both must pass):
-//   - classical: each side's TLS certificate is self-signed with its ed25519
+//   - classical: each side's TLS certificate is self-signed with its ECDSA P-384
 //     identity key, pinned to the key recorded at pairing (no CA);
 //   - post-quantum: each side signs this connection's TLS exporter value with its
 //     ML-DSA-65 identity key (FIPS 204), verified against the pinned ML-DSA key.
 //     The signature is bound to the TLS session, so it can't be replayed elsewhere.
 //
 // Pairing: a one-time code (60 bits, single use, 10 minutes). Both sides prove
-// knowledge of it with an HMAC-SHA256 over ALL FOUR public keys (both ed25519, both
+// knowledge of it with an HMAC-SHA256 over ALL FOUR public keys (both P-384, both
 // ML-DSA) as actually seen on the connection, so a machine in the middle can't pair
 // itself in. HMAC with a secret code is not affected by quantum computers.
 
@@ -21,7 +21,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/mldsa"
 	"crypto/rand"
@@ -83,7 +84,7 @@ var remoteAllowed = map[string]bool{
 
 type Peer struct {
 	Name     string   `json:"name"`
-	PubKey   string   `json:"pubkey"`       // base64 ed25519 public key
+	PubKey   string   `json:"pubkey"`       // base64 P-384 public key (uncompressed point)
 	MLDSAKey string   `json:"mldsa_pubkey"` // base64 ML-DSA-65 public key
 	Addrs    []string `json:"addrs"`        // last known host:port, newest first
 	Paired   string   `json:"paired"`       // RFC3339
@@ -101,8 +102,8 @@ func (c *Config) port() int {
 	return defaultPort
 }
 
-func (c *Config) peerByKey(edPub []byte) *Peer {
-	k := base64.StdEncoding.EncodeToString(edPub)
+func (c *Config) peerByKey(clPub []byte) *Peer {
+	k := base64.StdEncoding.EncodeToString(clPub)
 	for _, p := range c.Peers {
 		if p.PubKey == k {
 			return p
@@ -120,30 +121,43 @@ func (c *Config) peerByName(n string) *Peer {
 	return nil
 }
 
-func (p *Peer) keys() (ed []byte, ml *mldsa.PublicKey, err error) {
-	ed, err = base64.StdEncoding.DecodeString(p.PubKey)
-	if err != nil || len(ed) != ed25519.PublicKeySize {
-		return nil, nil, fmt.Errorf("%s: bad ed25519 key", p.Name)
+func (p *Peer) keys() (cl []byte, ml *mldsa.PublicKey, err error) {
+	cl, err = base64.StdEncoding.DecodeString(p.PubKey)
+	if err != nil || len(cl) != 97 || cl[0] != 4 {
+		return nil, nil, fmt.Errorf("%s was paired before v0.8 (Ed25519 keys): re-pair it (`ttm unpair %s`, then `ttm pair`)", p.Name, p.Name)
 	}
 	mlb, err := base64.StdEncoding.DecodeString(p.MLDSAKey)
 	if err != nil || len(mlb) == 0 {
-		return nil, nil, fmt.Errorf("%s was paired before post-quantum keys existed: re-pair it (`ttm unpair %s`, then `ttm pair`)", p.Name, p.Name)
+		return nil, nil, fmt.Errorf("%s has no post-quantum key: re-pair it (`ttm unpair %s`, then `ttm pair`)", p.Name, p.Name)
 	}
 	ml, err = mldsa.NewPublicKey(mldsa.MLDSA65(), mlb)
-	return ed, ml, err
+	return cl, ml, err
 }
 
-// ---- identity: ed25519 + ML-DSA-65 ----
+// ---- identity: ECDSA P-384 (classical, TLS) + ML-DSA-65 (post-quantum) ----
+//
+// P-384 rather than Ed25519 because Apple's TLS stack (the iOS companion) only
+// supports RSA/ECDSA certificates. A computer's classical identity is its P-384
+// public key as an uncompressed point (0x04 || X || Y, 97 bytes), the same bytes
+// iOS's SecKeyCopyExternalRepresentation returns.
 
 type identity struct {
-	ed ed25519.PrivateKey
+	cl *ecdsa.PrivateKey // P-384
 	ml *mldsa.PrivateKey
 }
 
-func (id *identity) edPub() []byte { return id.ed.Public().(ed25519.PublicKey) }
+func (id *identity) clPub() []byte { return p384Bytes(&id.cl.PublicKey) }
 func (id *identity) mlPub() []byte { return id.ml.PublicKey().Bytes() }
 func (id *identity) fingerprint() string {
-	return fingerprint(id.edPub(), id.mlPub())
+	return fingerprint(id.clPub(), id.mlPub())
+}
+
+func p384Bytes(k *ecdsa.PublicKey) []byte {
+	e, err := k.ECDH()
+	if err != nil {
+		return nil
+	}
+	return e.Bytes()
 }
 
 func identityPath() string { return filepath.Join(configDir(), "identity.pem") }
@@ -173,8 +187,9 @@ func loadIdentity() (*identity, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", identityPath(), err)
 			}
-			if ed, ok := k.(ed25519.PrivateKey); ok {
-				id.ed = ed
+			// an Ed25519 key from v0.7 and earlier is replaced by a new P-384 key
+			if ec, ok := k.(*ecdsa.PrivateKey); ok && ec.Curve == elliptic.P384() {
+				id.cl = ec
 			}
 		case mlSeedBlock:
 			if id.ml, err = mldsa.NewPrivateKey(mldsa.MLDSA65(), blk.Bytes); err != nil {
@@ -182,12 +197,12 @@ func loadIdentity() (*identity, error) {
 			}
 		}
 	}
-	if id.ed != nil && id.ml != nil {
+	if id.cl != nil && id.ml != nil {
 		return id, nil
 	}
-	// create whatever is missing (v0.2.0 identities only had ed25519)
-	if id.ed == nil {
-		if _, id.ed, err = ed25519.GenerateKey(rand.Reader); err != nil {
+	// create whatever is missing
+	if id.cl == nil {
+		if id.cl, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader); err != nil {
 			return nil, err
 		}
 	}
@@ -200,7 +215,10 @@ func loadIdentity() (*identity, error) {
 	} else {
 		seed = id.ml.Bytes()
 	}
-	der, _ := x509.MarshalPKCS8PrivateKey(id.ed)
+	der, err := x509.MarshalPKCS8PrivateKey(id.cl)
+	if err != nil {
+		return nil, err
+	}
 	out := append(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}),
 		pem.EncodeToMemory(&pem.Block{Type: mlSeedBlock, Bytes: seed})...)
 	if err := writeFileAtomic(identityPath(), out, 0o600); err != nil {
@@ -210,9 +228,9 @@ func loadIdentity() (*identity, error) {
 }
 
 // fingerprint covers both public keys.
-func fingerprint(edPub, mlPub []byte) string {
+func fingerprint(clPub, mlPub []byte) string {
 	h := sha256.New()
-	h.Write(edPub)
+	h.Write(clPub)
 	h.Write(mlPub)
 	f := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h.Sum(nil))[:16]
 	return f[:4] + "-" + f[4:8] + "-" + f[8:12] + "-" + f[12:]
@@ -227,11 +245,11 @@ func selfCert(id *identity, name string) (tls.Certificate, error) {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, id.ed.Public(), id.ed)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &id.cl.PublicKey, id.cl)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: id.ed}, nil
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: id.cl}, nil
 }
 
 func randSerial() *big.Int {
@@ -242,12 +260,17 @@ func randSerial() *big.Int {
 	return n
 }
 
-func peerEd(cs tls.ConnectionState) []byte {
+// peerClassical: the other side's P-384 key from its TLS certificate (nil for
+// anything else).
+func peerClassical(cs tls.ConnectionState) []byte {
 	if len(cs.PeerCertificates) == 0 {
 		return nil
 	}
-	pub, _ := cs.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-	return pub
+	pub, ok := cs.PeerCertificates[0].PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P384() {
+		return nil
+	}
+	return p384Bytes(pub)
 }
 
 // ---- connection binding: ML-DSA signature over the TLS exporter ----
@@ -393,6 +416,7 @@ func startNet(cfg *Config) (*netServer, error) {
 	mux.HandleFunc("/v1/exec", ns.pq(ns.handleExec))
 	mux.HandleFunc("/v1/pair", ns.pq(ns.handlePair))
 	mux.HandleFunc("/v1/hello", ns.pq(ns.handleHello))
+	mux.HandleFunc("/v1/auth", ns.pq(ns.handleAuth))
 	mux.HandleFunc("/v1/attach", ns.pq(ns.handleAttach))
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(ns.port))
 	if err != nil {
@@ -408,7 +432,7 @@ func startNet(cfg *Config) (*netServer, error) {
 		}
 	}()
 	ns.mdns, err = zeroconf.Register(cfg.Prefix, mdnsService, "local.", ns.port,
-		[]string{"id=" + base64.StdEncoding.EncodeToString(id.edPub()), "v=" + version}, nil)
+		[]string{"id=" + base64.StdEncoding.EncodeToString(id.clPub()), "v=" + version}, nil)
 	if err != nil {
 		log.Printf("net: mDNS announce failed (peers can still use addresses): %v", err)
 	}
@@ -500,13 +524,13 @@ func (l *failLimiter) fail(r *http.Request) {
 	l.n[remoteIP(r)]++
 }
 
-// authPeer: classical (pinned ed25519 TLS key) AND post-quantum (ML-DSA signature).
+// authPeer: classical (pinned P-384 TLS key) AND post-quantum (ML-DSA signature).
 func authPeer(r *http.Request) (*Config, *Peer, error) {
 	cfg, err := loadConfig() // read fresh: pairing/unpairing apply immediately
 	if err != nil {
 		return nil, nil, err
 	}
-	p := cfg.peerByKey(peerEd(*r.TLS))
+	p := cfg.peerByKey(peerClassical(*r.TLS))
 	if p == nil {
 		return cfg, nil, errNotPaired
 	}
@@ -524,7 +548,7 @@ var errNotPaired = errors.New("not paired with this computer")
 
 func isPairedConn(r *http.Request) bool {
 	cfg, err := loadConfig()
-	return err == nil && r.TLS != nil && cfg.peerByKey(peerEd(*r.TLS)) != nil
+	return err == nil && r.TLS != nil && cfg.peerByKey(peerClassical(*r.TLS)) != nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -548,6 +572,22 @@ func (ns *netServer) handleHello(w http.ResponseWriter, r *http.Request) {
 	}
 	if ns.sign(w, r) {
 		writeJSON(w, 200, helloResp{Name: cfg.Prefix, Version: version})
+	}
+}
+
+// handleAuth is the first request on every connection from a paired computer:
+// both sides prove their ML-DSA identity before the client sends anything that
+// matters. Even an attacker who could break the classical TLS keys and pose as
+// this server would learn nothing but a signature bound to its own connection.
+func (ns *netServer) handleAuth(w http.ResponseWriter, r *http.Request) {
+	_, p, err := authPeer(r)
+	if p == nil {
+		ns.unauth.fail(r)
+		writeJSON(w, 403, map[string]string{"error": err.Error()})
+		return
+	}
+	if ns.sign(w, r) {
+		writeJSON(w, 200, map[string]string{"ok": "authenticated"})
 	}
 }
 
@@ -659,17 +699,17 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, pairResp{Error: "bad request"}) // malformed: the code stays valid
 		return
 	}
-	serverEd, serverML := ns.id.edPub(), ns.id.mlPub()
-	clientEd := peerEd(*r.TLS)
+	serverCl, serverML := ns.id.clPub(), ns.id.mlPub()
+	clientCl := peerClassical(*r.TLS)
 	clientML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), req.MLDSAKey)
-	if clientEd == nil || err != nil {
+	if clientCl == nil || err != nil {
 		ns.unauth.fail(r)
 		writeJSON(w, 400, pairResp{Error: "bad request"})
 		return
 	}
 	// At most 5 well-formed guesses per code (60 bits: guessing is hopeless either
 	// way; a few tries just make it harder for a stranger to burn your code).
-	if !hmac.Equal(req.MAC, pairMAC(ps.Code, "client", serverEd, clientEd, req.MLDSAKey)) {
+	if !hmac.Equal(req.MAC, pairMAC(ps.Code, "client", serverCl, clientCl, req.MLDSAKey)) {
 		ns.unauth.fail(r)
 		ps.Attempts++
 		if ps.Attempts >= maxPairAttempts {
@@ -691,13 +731,13 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	port := req.Port
-	if port <= 0 || port > 65535 {
-		port = defaultPort
+	var addr string // empty for client-only peers such as the iOS app (port 0)
+	if req.Port > 0 && req.Port <= 65535 {
+		addr = net.JoinHostPort(host, strconv.Itoa(req.Port))
 	}
 	var name string
 	cfg, err := updateConfig(func(c *Config) error {
-		name = addPeer(c, sanitizeName(req.Name), clientEd, req.MLDSAKey, net.JoinHostPort(host, strconv.Itoa(port)))
+		name = addPeer(c, sanitizeName(req.Name), clientCl, req.MLDSAKey, addr)
 		return nil
 	})
 	if err != nil {
@@ -705,19 +745,19 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, pairResp{Error: "internal error"})
 		return
 	}
-	log.Printf("net: paired with %s (%s)", name, fingerprint(clientEd, req.MLDSAKey))
+	log.Printf("net: paired with %s (%s)", name, fingerprint(clientCl, req.MLDSAKey))
 	if !ns.sign(w, r) {
 		return
 	}
 	writeJSON(w, 200, pairResp{Name: cfg.Prefix, MLDSAKey: serverML,
-		MAC: pairMAC(ps.Code, "server", serverEd, clientEd, req.MLDSAKey, serverML)})
+		MAC: pairMAC(ps.Code, "server", serverCl, clientCl, req.MLDSAKey, serverML)})
 }
 
 // addPeer records a paired computer (replacing an older pairing with the same
 // key) and returns the name it was stored under: a different computer with the
 // same name is never overwritten, the new one gets a suffix instead.
-func addPeer(cfg *Config, name string, edPub, mlPub []byte, addr string) string {
-	k := base64.StdEncoding.EncodeToString(edPub)
+func addPeer(cfg *Config, name string, clPub, mlPub []byte, addr string) string {
+	k := base64.StdEncoding.EncodeToString(clPub)
 	var keep []*Peer
 	for _, p := range cfg.Peers {
 		if p.PubKey != k {
@@ -738,29 +778,65 @@ func addPeer(cfg *Config, name string, edPub, mlPub []byte, addr string) string 
 		}
 		name = fmt.Sprintf("%s-%d", base, i)
 	}
+	var addrs []string
+	if addr != "" {
+		addrs = []string{addr}
+	}
 	cfg.Peers = append(keep, &Peer{Name: name, PubKey: k, MLDSAKey: base64.StdEncoding.EncodeToString(mlPub),
-		Addrs: []string{addr}, Paired: time.Now().Format(time.RFC3339)})
+		Addrs: addrs, Paired: time.Now().Format(time.RFC3339)})
 	return name
 }
 
 // ---- client ----
 
-// peerCall makes one request to addr. wantEd pins the server's ed25519 key (nil:
+// peerCall makes one request to addr. wantCl pins the server's P-384 key (nil:
 // accept any, for pairing; the caller then authenticates via the pairing MAC).
 // serverML, if set, is used to verify the server's post-quantum signature.
 type peerCall struct {
 	id       *identity
 	name     string
 	addr     string
-	wantEd   []byte
+	wantCl   []byte
 	serverML *mldsa.PublicKey
 	timeout  time.Duration
+}
+
+func (pc peerCall) authRoundTrip(conn *tls.Conn, br *bufio.Reader, cs tls.ConnectionState, sig string) error {
+	req, err := http.NewRequest("POST", "https://"+pc.addr+"/v1/auth", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(sigHeader, sig)
+	if err := req.Write(conn); err != nil {
+		return err
+	}
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return err
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	resp.Body.Close()
+	switch {
+	case resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "":
+		return errNotPairedThere
+	case resp.StatusCode == 429:
+		return errors.New("the other computer is rate limiting requests from this address; try again shortly")
+	case resp.StatusCode == 404:
+		return errors.New("the other computer runs an older TTM (before v0.8): update it, then re-pair")
+	case resp.StatusCode != 200:
+		return fmt.Errorf("authentication failed: HTTP %d", resp.StatusCode)
+	}
+	if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {
+		return fmt.Errorf("server failed post-quantum authentication: %w", err)
+	}
+	return nil
 }
 
 type callResult struct {
 	status   int
 	body     []byte
-	serverEd []byte
+	serverCl []byte
 	cs       tls.ConnectionState
 	sig      string
 }
@@ -779,11 +855,11 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 		CurvePreferences:   pqGroups,
 		InsecureSkipVerify: true, // no CA: the peer's keys are pinned below instead
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			pub := peerEd(cs)
+			pub := peerClassical(cs)
 			if pub == nil {
-				return errors.New("peer presented no ed25519 key")
+				return errors.New("peer presented no P-384 key")
 			}
-			if pc.wantEd != nil && !bytes.Equal(pub, pc.wantEd) {
+			if pc.wantCl != nil && !bytes.Equal(pub, pc.wantCl) {
 				return errors.New("peer key mismatch (a different computer answered; re-pair if it was reinstalled)")
 			}
 			return nil
@@ -809,6 +885,14 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 	if err != nil {
 		return fail(err)
 	}
+	br := bufio.NewReader(conn)
+	if pc.serverML != nil {
+		// Mutual post-quantum authentication first; the request itself is sent
+		// only once the server has proven its ML-DSA identity on this connection.
+		if err := pc.authRoundTrip(conn, br, cs, sig); err != nil {
+			return fail(err)
+		}
+	}
 	if f, ok := in.(func(tls.ConnectionState) any); ok {
 		in = f(cs) // body that depends on the handshake (pairing proof)
 	}
@@ -822,7 +906,6 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 	if err := req.Write(conn); err != nil {
 		return fail(err)
 	}
-	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		return fail(err)
@@ -855,7 +938,7 @@ func (pc peerCall) do(path string, in any) (*callResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &callResult{status: resp.StatusCode, body: body, serverEd: peerEd(cs), cs: cs, sig: resp.Header.Get(sigHeader)}, nil
+	return &callResult{status: resp.StatusCode, body: body, serverCl: peerClassical(cs), cs: cs, sig: resp.Header.Get(sigHeader)}, nil
 }
 
 // stream: like do, but on success hands back the open connection (for attach).
@@ -880,7 +963,7 @@ func (pc peerCall) stream(path string, in any) (net.Conn, *bufio.Reader, error) 
 
 type discovered struct {
 	Name    string
-	PubKey  string // ed25519, base64
+	PubKey  string // P-384 point, base64
 	Version string
 	Addrs   []string
 }
@@ -981,13 +1064,13 @@ func callPeer(cfg *Config, p *Peer, found []discovered, path string, in any, tim
 	if err != nil {
 		return nil, "", err
 	}
-	ed, ml, err := p.keys()
+	cl, ml, err := p.keys()
 	if err != nil {
 		return nil, "", err
 	}
 	var lastErr error
 	for _, a := range peerAddrs(p, found) {
-		res, err := peerCall{id: id, name: cfg.Prefix, addr: a, wantEd: ed, serverML: ml, timeout: timeout}.do(path, in)
+		res, err := peerCall{id: id, name: cfg.Prefix, addr: a, wantCl: cl, serverML: ml, timeout: timeout}.do(path, in)
 		if err != nil {
 			lastErr = err
 			continue

@@ -87,13 +87,13 @@ func cmdPeers() error {
 	if err != nil {
 		return err
 	}
-	me := id.edPub()
+	me := id.clPub()
 	state := "off (`ttm pair --accept` or `ttm net on` to enable)"
 	if cfg.Net.Enabled {
 		state = fmt.Sprintf("on, port %d", cfg.port())
 	}
 	fmt.Printf("this computer: %s  id %s  network %s\n", cfg.Prefix, id.fingerprint(), state)
-	fmt.Println("security: TLS 1.3 with hybrid post-quantum key exchange; ed25519 + ML-DSA-65 identities")
+	fmt.Println("security: TLS 1.3 with hybrid post-quantum key exchange; ECDSA P-384 + ML-DSA-65 identities")
 	fmt.Println()
 	found := discover(2 * time.Second)
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -104,6 +104,8 @@ func cmdPeers() error {
 		status, ver, addr, kex := "unreachable", "", "", ""
 		if _, _, err := p.keys(); err != nil {
 			status = "re-pair needed"
+		} else if len(p.Addrs) == 0 && peerAddrs(p, found) == nil {
+			status = "client only (app)"
 		} else if res, a, err := callPeer(cfg, p, found, "/v1/hello", struct{}{}, 4*time.Second); err == nil {
 			var h helloResp
 			json.Unmarshal(res.body, &h)
@@ -187,7 +189,7 @@ func cmdPair(args []string) error {
 	if err != nil {
 		return err
 	}
-	myEd, myML := id.edPub(), id.mlPub()
+	myCl, myML := id.clPub(), id.mlPub()
 	var lastErr error
 	for _, a := range addrs {
 		// One connection: the request body is built after the handshake, so the
@@ -195,7 +197,7 @@ func cmdPair(args []string) error {
 		res, err := peerCall{id: id, name: cfg.Prefix, addr: a, timeout: 20 * time.Second}.do("/v1/pair",
 			func(cs tls.ConnectionState) any {
 				return pairReq{Name: cfg.Prefix, Port: cfg.port(), MLDSAKey: myML,
-					MAC: pairMAC(code, "client", peerEd(cs), myEd, myML)}
+					MAC: pairMAC(code, "client", peerClassical(cs), myCl, myML)}
 			})
 		if err != nil {
 			lastErr = err
@@ -209,8 +211,8 @@ func cmdPair(args []string) error {
 		if r.Error != "" {
 			return errors.New(r.Error)
 		}
-		serverEd := res.serverEd
-		if !hmac.Equal(r.MAC, pairMAC(code, "server", serverEd, myEd, myML, r.MLDSAKey)) {
+		serverCl := res.serverCl
+		if !hmac.Equal(r.MAC, pairMAC(code, "server", serverCl, myCl, myML, r.MLDSAKey)) {
 			return errors.New("the other side did not prove it knows the code: NOT paired (possible impostor on the network)")
 		}
 		serverML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), r.MLDSAKey)
@@ -222,12 +224,12 @@ func cmdPair(args []string) error {
 		}
 		var name string
 		if _, err := updateConfig(func(c *Config) error {
-			name = addPeer(c, sanitizeName(r.Name), serverEd, r.MLDSAKey, a)
+			name = addPeer(c, sanitizeName(r.Name), serverCl, r.MLDSAKey, a)
 			return nil
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("✓ paired with %s (id %s), key exchange %v\n  try: ttm @%s ls\n", name, fingerprint(serverEd, r.MLDSAKey), res.cs.CurveID, name)
+		fmt.Printf("✓ paired with %s (id %s), key exchange %v\n  try: ttm @%s ls\n", name, fingerprint(serverCl, r.MLDSAKey), res.cs.CurveID, name)
 		return nil
 	}
 	return fmt.Errorf("could not reach %s: %v", target, lastErr)
