@@ -36,8 +36,19 @@ Hosts:
                              keep one conversation alive as its own host,
                              resumable after any outage (not just 4 hours)
 
+Other computers (paired peer-to-peer, found via mDNS on the local network):
+  ttm peers                  this computer's id, paired and discovered computers
+  ttm pair --accept          show a one-time code on this computer...
+  ttm pair PC|HOST CODE      ...and enter it on the other one
+  ttm @PC <command>          run any host command on a paired computer,
+                             e.g. ttm @laptop ls, ttm @laptop add '~/code/x' --trust
+  ttm @all ls                every computer at once
+  ttm unpair PC              revoke a computer
+  ttm peer addr PC HOST[:PORT]  address for a peer outside this network (VPN)
+  ttm net [on|off]           accept remote commands (on after pairing)
+
 Other:
-  ttm update [--check]       update to the latest GitHub release (daemon also
+  ttm update [--check]      update to the latest GitHub release (daemon also
                              checks every 6h; running sessions stay connected)
   ttm autoupdate on|off
   ttm doctor                 check claude, login, daemon, trust
@@ -53,6 +64,13 @@ func main() {
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
+	if strings.HasPrefix(cmd, "@") && len(cmd) > 1 {
+		if err := cmdRemote(cmd[1:], args); err != nil {
+			fmt.Fprintln(os.Stderr, "ttm:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	switch cmd {
 	case "install":
 		err = cmdInstall(args)
@@ -88,6 +106,16 @@ func main() {
 		err = cmdUpdate(args)
 	case "autoupdate":
 		err = cmdAutoUpdate(args)
+	case "peers":
+		err = cmdPeers()
+	case "pair":
+		err = cmdPair(args)
+	case "unpair":
+		err = cmdUnpair(args)
+	case "peer":
+		err = cmdPeer(args)
+	case "net":
+		err = cmdNet(args)
 	case "doctor":
 		err = cmdDoctor()
 	case "version", "--version", "-v":

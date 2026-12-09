@@ -34,6 +34,8 @@ type Config struct {
 	Env          map[string]string `json:"env,omitempty"`            // extra env for children (PATH captured at install)
 	UpdateRepo   string            `json:"update_repo,omitempty"`    // GitHub owner/repo for self-update (default KilianSen/ttm)
 	NoAutoUpdate bool              `json:"no_auto_update,omitempty"` // daemon checks releases every 6h unless set
+	Net          NetConfig         `json:"net"`                      // peer-to-peer remote management (off until pairing)
+	Peers        []*Peer           `json:"peers,omitempty"`          // paired computers allowed to manage this one
 	Hosts        []*Host           `json:"hosts"`
 }
 

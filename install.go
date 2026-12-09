@@ -295,6 +295,16 @@ everything (full path: ` + "`TTM_BIN`" + `). Do not edit TTM's config files by h
 | Health check (login, daemon, trust) | ` + "`ttm doctor`" + ` |
 | Update TTM now / check | ` + "`ttm update`" + `, ` + "`ttm update --check`" + ` (sessions stay connected) |
 
+## Other computers
+
+Paired computers can be managed from here with ` + "`ttm @PC <command>`" + `, e.g.
+` + "`ttm @laptop ls`" + `, ` + "`ttm @laptop add '~/code/shop' --trust`" + `, ` + "`ttm @all ls`" + `.
+` + "`ttm peers`" + ` lists them (and unpaired TTM computers on this network).
+Quote paths starting with ~ so they resolve on the TARGET computer.
+Pairing: ` + "`ttm pair --accept`" + ` on one computer shows a code; ` + "`ttm pair <pc> <code>`" + `
+on the other completes it. Only pair or unpair when the user asks. When the user
+names another computer, use ` + "`@`" + `; otherwise commands act on this computer.
+
 Hosts appear in the app as ` + "`<computer>/<name>`" + `. After ` + "`ttm add`" + ` the new entry
 shows up within a few seconds.
 

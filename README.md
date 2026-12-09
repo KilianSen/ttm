@@ -39,6 +39,24 @@ The daemon checks GitHub releases every 6 hours and updates itself (checksum ver
 
 To release a new version, push a tag: `git tag v0.2.0 && git push --tags`. The GitHub Actions workflow builds all six binaries along with `SHA256SUMS` and the install scripts.
 
+## Managing other computers (peer-to-peer, no server)
+
+Computers running TTM find each other on the local network via mDNS. Once paired, any of them can manage the others, including from the app: open **any** computer's `· TTM` control session and say *"start a session on the laptop in ~/code/shop"*. Claude runs `ttm @laptop add '~/code/shop' --trust`.
+
+```sh
+ttm pair --accept                 # on computer A: shows a one-time code like 7KQ4-M2XD-9PRT
+ttm pair A 7KQ4-M2XD-9PRT         # on computer B (or `ttm pair 192.168.1.20 CODE`)
+ttm peers                         # paired + discovered computers, online status
+ttm @A ls   /   ttm @all ls       # run commands on one or all computers
+ttm unpair A                      # revoke
+ttm peer addr A 100.64.0.5        # computers on other networks, e.g. over Tailscale
+```
+
+- **Security.** Each computer has its own ed25519 key. Connections use mutual TLS 1.3, and both sides are pinned to the keys exchanged when they were paired, so there is no CA and no shared secret. The pairing code is 60 bits, works once and expires after 10 minutes. Both sides prove they know it with an HMAC over both public keys, so a machine in the middle can't pair itself in. A wrong code uses the code up.
+- **What a paired computer can run:** ls, add, rm, start, stop, restart, logs, trust, sessions, resume, doctor, update and version. It cannot run install, uninstall, pair or unpair, and it cannot chain `@` commands. Every remote command is logged on the target computer (`ttm logs daemon`).
+- **Off by default.** Nothing listens until you pair or run `ttm net on`. It uses TCP port 47821 (`ttm net on --port N` to change it) plus mDNS on UDP 5353.
+- **Windows:** the first time TTM listens, Windows Firewall asks whether to allow it. Allow it on private networks, which needs admin once.
+
 ## Commands
 
 ```

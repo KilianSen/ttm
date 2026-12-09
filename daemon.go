@@ -49,6 +49,28 @@ type daemon struct {
 	state    *State
 	failures map[string]int
 	self     string // path of our binary (an update replaces the file there)
+	net      *netServer
+	netRetry time.Time
+}
+
+// ensureNet starts/stops the peer listener to match the config.
+func (d *daemon) ensureNet() {
+	c := d.cfg
+	want := c != nil && c.Net.Enabled
+	if d.net != nil && (!want || d.net.port != c.port()) {
+		log.Printf("net: stopping listener")
+		d.net.Close()
+		d.net = nil
+	}
+	if want && d.net == nil && time.Now().After(d.netRetry) {
+		ns, err := startNet(c)
+		if err != nil {
+			log.Printf("net: cannot listen on port %d: %v (retrying in 1m)", c.port(), err)
+			d.netRetry = time.Now().Add(time.Minute)
+			return
+		}
+		d.net = ns
+	}
 }
 
 func runDaemon() error {
@@ -87,6 +109,9 @@ func runDaemon() error {
 			log.Printf("shutdown requested, stopping all sessions gracefully")
 			d.stopAll()
 			d.writeState()
+			if d.net != nil {
+				d.net.Close()
+			}
 			return nil
 		case "reexec":
 			return d.reexec()
@@ -107,6 +132,9 @@ func runDaemon() error {
 			log.Printf("got %v, stopping all sessions gracefully", s)
 			d.stopAll()
 			d.writeState()
+			if d.net != nil {
+				d.net.Close()
+			}
 			return nil
 		case <-t.C:
 		}
@@ -159,6 +187,9 @@ func (d *daemon) reexec() error {
 		}
 	}
 	d.writeState()
+	if d.net != nil {
+		d.net.Close()
+	}
 	os.Remove(pidPath())
 	if underServiceManager() {
 		log.Printf("handing over: exiting so the service manager starts the new version")
@@ -170,6 +201,7 @@ func (d *daemon) reexec() error {
 
 func (d *daemon) reconcile() (action string) {
 	d.reloadConfig()
+	d.ensureNet()
 	if a := d.handleRequests(); a != "" {
 		return a
 	}
