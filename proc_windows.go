@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -63,3 +64,24 @@ func detachDaemon(exe string) error {
 		CreationFlags: createNoWindow | windows.CREATE_NEW_PROCESS_GROUP | 0x00000008 /* DETACHED_PROCESS */}
 	return cmd.Start()
 }
+
+// listProcs via a toolhelp snapshot: pid, parent and exe name (Windows doesn't
+// expose other processes' command lines cheaply; servers are found via their sessions).
+func listProcs() []procEntry {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+	var e windows.ProcessEntry32
+	e.Size = uint32(unsafe.Sizeof(e))
+	var ps []procEntry
+	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		ps = append(ps, procEntry{PID: int(e.ProcessID), PPID: int(e.ParentProcessID), Args: windows.UTF16ToString(e.ExeFile[:])})
+	}
+	return ps
+}
+
+func procCwd(pid int) string { return "" }
+
+func procTerminate(pid int, grace time.Duration) { procStop(pid, grace) }

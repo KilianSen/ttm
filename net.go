@@ -77,7 +77,7 @@ var remoteAllowed = map[string]bool{
 	"ls": true, "list": true, "status": true, "add": true, "rm": true, "remove": true,
 	"start": true, "stop": true, "restart": true, "logs": true, "log": true, "trust": true,
 	"sessions": true, "resume": true, "doctor": true, "update": true, "autoupdate": true,
-	"version": true,
+	"version": true, "adopt": true,
 }
 
 type Peer struct {

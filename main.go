@@ -31,6 +31,11 @@ Hosts:
   ttm ls [--json]            list hosts and their status
   ttm start|stop|restart NAME|all
   ttm logs NAME [-n LINES] [-f]
+  ttm adopt --list           Claude processes running outside TTM
+  ttm adopt PID [--name N] [--yes]
+                             take one over: a terminal session becomes a pinned,
+                             attachable host; a remote-control server is restarted
+                             under TTM (its sessions reconnect)
   ttm attach NAME [--view]   look into / type into a terminal or pinned session
                              (Ctrl+] detaches; the session keeps running)
   ttm @PC attach NAME        same, on another computer
@@ -110,6 +115,8 @@ func main() {
 		err = cmdUpdate(args)
 	case "autoupdate":
 		err = cmdAutoUpdate(args)
+	case "adopt":
+		err = cmdAdopt(args)
 	case "attach":
 		err = cmdAttach(args, "")
 	case "peers":

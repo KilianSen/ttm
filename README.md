@@ -56,6 +56,20 @@ ttm logs api -f                # or just follow the output as text
 
 Ctrl+] detaches, and the session keeps running. Several people can watch at once, and the last interactive client to resize sets the terminal size. Local attach uses a socket that only your user can open. Remote attach requires a paired computer, and each attach is logged on the target.
 
+## Adopting sessions started outside TTM
+
+```sh
+ttm adopt --list              # Claude processes not managed by TTM
+ttm adopt 12745               # take one over (asks first if it is in someone's terminal)
+ttm adopt 12745 --yes --name api
+ttm @office-pc adopt --list   # on another computer
+```
+
+- **Terminal sessions** (Claude running in a terminal): the conversation becomes a pinned host, so it survives reboots and you can attach to it. The original process is asked to exit first, because two processes on one conversation would conflict. That needs `--yes`, or a "y" at the prompt.
+- **Remote-control servers** (`claude rc` started by hand): TTM stops them gracefully and restarts them in the same folder, with the same `--spawn`, `--capacity` and `--permission-mode`, so their open sessions reconnect.
+- Sessions a server started are adopted along with it. TTM never lists its own processes or the session you run `ttm` from.
+- How it finds them: Claude Code's registry of running instances (`~/.claude/sessions/*.json`) plus the process list. The token files in that folder are never read. On Windows, a server only shows up while it has at least one session open.
+
 ## Managing other computers (peer-to-peer, no server)
 
 Computers running TTM find each other on the local network via mDNS. Once paired, any of them can manage the others, including from the app: open **any** computer's `· TTM` control session and say *"start a session on the laptop in ~/code/shop"*. Claude runs `ttm @laptop add '~/code/shop' --trust`.

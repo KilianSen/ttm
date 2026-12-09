@@ -69,3 +69,56 @@ func addToUserPath(dir string) error { return nil }
 func setRunEntry(cmd string) error   { return nil }
 func removeRunEntry()                {}
 func enableVTOutput()                {}
+
+// listProcs: pid, parent and command line of every process (ps works on Linux and macOS).
+func listProcs() []procEntry {
+	out, err := exec.Command("ps", "-axo", "pid=,ppid=,args=").Output()
+	if err != nil {
+		return nil
+	}
+	var ps []procEntry
+	for _, l := range strings.Split(string(out), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 3 {
+			continue
+		}
+		pid, e1 := strconv.Atoi(f[0])
+		ppid, e2 := strconv.Atoi(f[1])
+		if e1 != nil || e2 != nil {
+			continue
+		}
+		ps = append(ps, procEntry{PID: pid, PPID: ppid, Args: strings.Join(f[2:], " ")})
+	}
+	return ps
+}
+
+func procCwd(pid int) string {
+	if runtime.GOOS == "linux" {
+		d, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd")
+		return d
+	}
+	out, err := exec.Command("lsof", "-a", "-p", strconv.Itoa(pid), "-d", "cwd", "-Fn").Output()
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(l, "n") {
+			return l[1:]
+		}
+	}
+	return ""
+}
+
+// procTerminate: SIGTERM (an interactive claude treats SIGINT as "clear input"),
+// SIGKILL after grace.
+func procTerminate(pid int, grace time.Duration) {
+	syscall.Kill(pid, syscall.SIGTERM)
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	syscall.Kill(pid, syscall.SIGKILL)
+}

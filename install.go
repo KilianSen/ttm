@@ -293,6 +293,7 @@ everything (full path: ` + "`TTM_BIN`" + `). Do not edit TTM's config files by h
 | Old conversations in a host's folder | ` + "`ttm sessions NAME`" + ` |
 | Bring back a conversation (any age) as its own session | ` + "`ttm resume NAME [SESSION_ID|latest]`" + ` |
 | One interactive session the user can also attach to from a terminal | ` + "`ttm add <dir> --terminal`" + ` |
+| Claude processes started outside TTM / take one over | ` + "`ttm adopt --list`" + `, ` + "`ttm adopt PID --yes`" + ` (only with the user's OK: a terminal session closes where it runs) |
 | Health check (login, daemon, trust) | ` + "`ttm doctor`" + ` |
 | Update TTM now / check | ` + "`ttm update`" + `, ` + "`ttm update --check`" + ` (sessions stay connected) |
 
