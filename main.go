@@ -588,10 +588,15 @@ func cmdDoctor() error {
 	if err != nil {
 		return nil
 	}
-	ver, verr := exec.Command(cfg.Claude, "--version").Output()
+	ver, verr := quiet(exec.Command(cfg.Claude, "--version")).Output()
 	ok(verr == nil, "claude "+cfg.Claude+" "+strings.TrimSpace(string(ver)))
-	out, aerr := exec.Command(cfg.Claude, "auth", "status").CombinedOutput()
-	ok(aerr == nil, "claude login: "+oneLine(string(out)))
+	out, _ := quiet(exec.Command(cfg.Claude, "auth", "status")).Output()
+	var auth struct {
+		LoggedIn   bool   `json:"loggedIn"`
+		AuthMethod string `json:"authMethod"`
+	}
+	json.Unmarshal(out, &auth)
+	ok(auth.LoggedIn && auth.AuthMethod == "claude.ai", fmt.Sprintf("claude login: logged in=%v, method=%s (remote control needs claude.ai)", auth.LoggedIn, auth.AuthMethod))
 	pid := daemonPID()
 	ok(pid != 0, fmt.Sprintf("daemon (pid %d)", pid))
 	if rel, err := latestRelease(cfg.repo()); err != nil {

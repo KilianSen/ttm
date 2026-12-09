@@ -31,7 +31,7 @@ The installer verifies the SHA256 checksum, copies `ttm` into `~/.local/bin` (`%
 |---|---|---|
 | Linux | systemd user service (+ `loginctl enable-linger`); crontab `@reboot` if systemd is missing | yes, with linger |
 | macOS | LaunchAgent `com.ttm.daemon` | needs automatic login |
-| Windows | Scheduled Task "TTM" at logon; adds itself to the user PATH | needs automatic sign-in |
+| Windows | per-user `Run` registry entry (no admin needed); adds itself to the user PATH | needs automatic sign-in |
 
 ## Updates
 

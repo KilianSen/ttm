@@ -72,7 +72,7 @@ func registerService(bin string, env map[string]string) (string, error) {
 	case "darwin":
 		return registerLaunchd(bin, env)
 	case "windows":
-		return registerSchtasks(bin)
+		return registerWindows(bin)
 	}
 	return "", fmt.Errorf("unsupported OS %s", runtime.GOOS)
 }
@@ -183,11 +183,11 @@ func xmlEsc(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
 }
 
-func registerSchtasks(bin string) (string, error) {
-	tr := `"` + bin + `" daemon --detach`
-	out, err := quiet(exec.Command("schtasks", "/Create", "/TN", "TTM", "/TR", tr, "/SC", "ONLOGON", "/RL", "LIMITED", "/F")).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("schtasks: %v: %s", err, out)
+// Windows: a per-user Run entry (HKCU\...\CurrentVersion\Run). Unlike a logon
+// scheduled task it needs no admin rights.
+func registerWindows(bin string) (string, error) {
+	if err := setRunEntry(`"` + bin + `" daemon --detach`); err != nil {
+		return "", fmt.Errorf("autostart registry entry: %w", err)
 	}
 	if err := restartDetached(bin); err != nil {
 		return "", err
@@ -195,7 +195,7 @@ func registerSchtasks(bin string) (string, error) {
 	if err := addToUserPath(filepath.Dir(bin)); err != nil {
 		fmt.Println("  ! could not add", filepath.Dir(bin), "to your PATH:", err)
 	}
-	return "Scheduled Task \"TTM\" at logon (for unattended reboots enable automatic sign-in)", nil
+	return "starts at sign-in (HKCU Run entry \"TTM\"); for unattended reboots enable automatic sign-in", nil
 }
 
 func unregisterService() {
@@ -220,7 +220,7 @@ func unregisterService() {
 		exec.Command("launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+serviceLabel).Run()
 		os.Remove(launchdPlist())
 	case "windows":
-		quiet(exec.Command("schtasks", "/Delete", "/TN", "TTM", "/F")).Run()
+		removeRunEntry()
 	}
 	stopDaemonAndWait()
 }

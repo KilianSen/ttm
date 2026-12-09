@@ -10,6 +10,24 @@ import (
 	"unsafe"
 )
 
+const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
+
+func setRunEntry(cmd string) error {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetStringValue("TTM", cmd)
+}
+
+func removeRunEntry() {
+	if k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE); err == nil {
+		k.DeleteValue("TTM")
+		k.Close()
+	}
+}
+
 // addToUserPath appends dir to the user's PATH (HKCU\Environment) if missing.
 func addToUserPath(dir string) error {
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
