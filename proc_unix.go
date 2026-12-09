@@ -68,3 +68,4 @@ func quiet(c *exec.Cmd) *exec.Cmd    { return c }
 func addToUserPath(dir string) error { return nil }
 func setRunEntry(cmd string) error   { return nil }
 func removeRunEntry()                {}
+func enableVTOutput()                {}

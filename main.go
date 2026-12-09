@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,12 +25,15 @@ Setup (once per computer, after ` + "`claude auth login`" + `):
   ttm install [--prefix NAME] [--trust DIR]...   install, autostart, control session
 
 Hosts:
-  ttm add DIR [--name N] [--trust] [--spawn same-dir|worktree|session]
+  ttm add DIR [--name N] [--trust] [--terminal] [--spawn same-dir|worktree|session]
               [--capacity N] [--permission-mode MODE]
   ttm rm NAME                remove a host (its sessions go offline)
   ttm ls [--json]            list hosts and their status
   ttm start|stop|restart NAME|all
-  ttm logs NAME [-n LINES]
+  ttm logs NAME [-n LINES] [-f]
+  ttm attach NAME [--view]   look into / type into a terminal or pinned session
+                             (Ctrl+] detaches; the session keeps running)
+  ttm @PC attach NAME        same, on another computer
   ttm trust DIR              trust DIR and everything below it for Claude Code
   ttm sessions NAME|DIR      conversations saved on disk for that folder
   ttm resume NAME [ID|latest] [--as NEWNAME]
@@ -106,6 +110,8 @@ func main() {
 		err = cmdUpdate(args)
 	case "autoupdate":
 		err = cmdAutoUpdate(args)
+	case "attach":
+		err = cmdAttach(args, "")
 	case "peers":
 		err = cmdPeers()
 	case "pair":
@@ -262,6 +268,7 @@ func cmdAdd(args []string) error {
 	spawn := fs.String("spawn", "", "server spawn mode: same-dir | worktree | session")
 	capacity := fs.Int("capacity", 0, "max concurrent sessions (server mode)")
 	perm := fs.String("permission-mode", "", "permission mode for sessions, e.g. acceptEdits, auto, plan")
+	terminal := fs.Bool("terminal", false, "one interactive session in a hidden terminal you can `ttm attach` to (instead of a server for app-started sessions)")
 	pos := parse(fs, args)
 	if len(pos) != 1 {
 		return errors.New("usage: ttm add DIR [--name N] [--trust]")
@@ -280,7 +287,7 @@ func cmdAdd(args []string) error {
 		return errors.New(`"ttm" is reserved for the control session; pick another --name`)
 	}
 	for _, h := range cfg.Hosts {
-		if h.Dir == dir && h.Mode == "server" {
+		if h.Dir == dir && h.Mode == "server" && !*terminal {
 			return fmt.Errorf("%s is already hosted as %q", dir, h.Name)
 		}
 	}
@@ -295,7 +302,11 @@ func cmdAdd(args []string) error {
 	} else if trustedBy(dir) == "" {
 		return fmt.Errorf("%s is not trusted by Claude Code yet.\n  Re-run with --trust to trust it (lets its hooks/MCP servers/settings run), or `ttm trust` a parent folder once", dir)
 	}
-	cfg.Hosts = append(cfg.Hosts, &Host{Name: n, Dir: dir, Mode: "server", Spawn: *spawn, Capacity: *capacity, PermissionMode: *perm})
+	mode := "server"
+	if *terminal {
+		mode = "session"
+	}
+	cfg.Hosts = append(cfg.Hosts, &Host{Name: n, Dir: dir, Mode: mode, Spawn: *spawn, Capacity: *capacity, PermissionMode: *perm})
 	if err := saveConfig(cfg); err != nil {
 		return err
 	}
@@ -436,9 +447,9 @@ func cmdLs(args []string) error {
 		}
 		mode := h.Mode
 		if h.Mode == "session" {
-			mode = "session"
+			mode = "terminal"
 			if h.Session != "" {
-				mode += ":" + h.Session[:min(8, len(h.Session))]
+				mode = "pinned:" + h.Session[:min(8, len(h.Session))]
 			}
 		}
 		name := h.Name
@@ -477,6 +488,7 @@ func shortDur(d time.Duration) string {
 func cmdLogs(args []string) error {
 	fs := flag.NewFlagSet("logs", flag.ExitOnError)
 	n := fs.Int("n", 40, "lines")
+	follow := fs.Bool("f", false, "keep printing new output")
 	pos := parse(fs, args)
 	if len(pos) != 1 {
 		return errors.New("usage: ttm logs NAME|daemon [-n LINES]")
@@ -486,11 +498,40 @@ func cmdLogs(args []string) error {
 		p = daemonLog()
 	}
 	out := tailFile(p, *n)
-	if out == "" {
+	if out == "" && !*follow {
 		return fmt.Errorf("no log at %s", p)
 	}
 	fmt.Println(out)
-	return nil
+	if !*follow {
+		return nil
+	}
+	st, _ := os.Stat(p)
+	var off int64
+	if st != nil {
+		off = st.Size()
+	}
+	for {
+		time.Sleep(500 * time.Millisecond)
+		st, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if st.Size() < off {
+			off = 0 // rotated
+		}
+		if st.Size() > off {
+			f, err := os.Open(p)
+			if err != nil {
+				continue
+			}
+			f.Seek(off, 0)
+			b := make([]byte, st.Size()-off)
+			nr, _ := io.ReadFull(f, b)
+			f.Close()
+			off += int64(nr)
+			os.Stdout.WriteString(stripANSI(string(b[:nr])))
+		}
+	}
 }
 
 func cmdTrust(args []string) error {

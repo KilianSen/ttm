@@ -3,12 +3,22 @@
 package main
 
 import (
+	"os"
 	"strings"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"unsafe"
 )
+
+// enableVTOutput lets the classic Windows console render the session's escape codes.
+func enableVTOutput() {
+	h := windows.Handle(os.Stdout.Fd())
+	var mode uint32
+	if windows.GetConsoleMode(h, &mode) == nil {
+		windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING|windows.DISABLE_NEWLINE_AUTO_RETURN)
+	}
+}
 
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 

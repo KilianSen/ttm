@@ -39,6 +39,23 @@ The daemon checks GitHub releases every 6 hours and updates itself (checksum ver
 
 To release a new version, push a tag: `git tag v0.2.0 && git push --tags`. The GitHub Actions workflow builds all six binaries along with `SHA256SUMS` and the install scripts.
 
+## Looking into a session from a terminal
+
+There are two kinds of hosts:
+- **Server hosts** (`ttm add DIR`) let the app start any number of sessions in a folder. Those sessions run headless, so there is **no terminal** to look into. Use the app.
+- **Terminal hosts** (`ttm add DIR --terminal`) and **pinned conversations** (`ttm resume …`) are one interactive Claude session each. It runs in a hidden terminal that TTM keeps open, and it's connected to the app at the same time.
+
+You can attach to terminal hosts and pinned conversations from any terminal, locally or from a paired computer:
+
+```sh
+ttm attach api                 # interactive: see the live session and type into it
+ttm attach api --view          # watch only; keystrokes are ignored
+ttm @office-pc attach api      # same, on another computer (over the post-quantum connection)
+ttm logs api -f                # or just follow the output as text
+```
+
+Ctrl+] detaches, and the session keeps running. Several people can watch at once, and the last interactive client to resize sets the terminal size. Local attach uses a socket that only your user can open. Remote attach requires a paired computer, and each attach is logged on the target.
+
 ## Managing other computers (peer-to-peer, no server)
 
 Computers running TTM find each other on the local network via mDNS. Once paired, any of them can manage the others, including from the app: open **any** computer's `· TTM` control session and say *"start a session on the laptop in ~/code/shop"*. Claude runs `ttm @laptop add '~/code/shop' --trust`.

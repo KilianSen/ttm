@@ -292,6 +292,7 @@ everything (full path: ` + "`TTM_BIN`" + `). Do not edit TTM's config files by h
 | Why did it fail | ` + "`ttm logs NAME`" + ` |
 | Old conversations in a host's folder | ` + "`ttm sessions NAME`" + ` |
 | Bring back a conversation (any age) as its own session | ` + "`ttm resume NAME [SESSION_ID|latest]`" + ` |
+| One interactive session the user can also attach to from a terminal | ` + "`ttm add <dir> --terminal`" + ` |
 | Health check (login, daemon, trust) | ` + "`ttm doctor`" + ` |
 | Update TTM now / check | ` + "`ttm update`" + `, ` + "`ttm update --check`" + ` (sessions stay connected) |
 
@@ -307,6 +308,10 @@ names another computer, use ` + "`@`" + `; otherwise commands act on this comput
 
 Hosts appear in the app as ` + "`<computer>/<name>`" + `. After ` + "`ttm add`" + ` the new entry
 shows up within a few seconds.
+
+Note: ` + "`ttm attach`" + ` needs a real keyboard/terminal, so you can't use it yourself; tell
+the user to run ` + "`ttm attach NAME`" + ` (or ` + "`ttm @PC attach NAME`" + `) in their own terminal.
+To see what a terminal/pinned session is doing, use ` + "`ttm logs NAME`" + `.
 
 ## Rules
 

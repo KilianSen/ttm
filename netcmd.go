@@ -26,6 +26,12 @@ func cmdRemote(target string, args []string) error {
 	if os.Getenv("TTM_REMOTE_FROM") != "" {
 		return errors.New("remote commands can't be chained")
 	}
+	if args[0] == "attach" {
+		if target == "all" {
+			return errors.New("attach to one computer at a time")
+		}
+		return cmdAttach(args[1:], target)
+	}
 	cfg := mustConfig()
 	found := discover(1500 * time.Millisecond)
 	if target == "all" {

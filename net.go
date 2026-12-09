@@ -336,6 +336,7 @@ func startNet(cfg *Config) (*netServer, error) {
 	mux.HandleFunc("/v1/exec", ns.signed(ns.handleExec))
 	mux.HandleFunc("/v1/pair", ns.signed(ns.handlePair))
 	mux.HandleFunc("/v1/hello", ns.signed(ns.handleHello))
+	mux.HandleFunc("/v1/attach", ns.signed(ns.handleAttach))
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(ns.port))
 	if err != nil {
 		return nil, err
@@ -567,13 +568,13 @@ type callResult struct {
 	sig      string
 }
 
-func (pc peerCall) do(path string, in any) (*callResult, error) {
+// open dials, checks the post-quantum handshake, sends a signed request and
+// returns the response with the connection still open.
+func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.Reader, tls.ConnectionState, error) {
+	var cs tls.ConnectionState
 	cert, err := selfCert(pc.id, pc.name)
 	if err != nil {
-		return nil, err
-	}
-	if pc.timeout == 0 {
-		pc.timeout = remoteTimeout + 10*time.Second
+		return nil, nil, nil, cs, err
 	}
 	tc := &tls.Config{
 		Certificates:       []tls.Certificate{cert},
@@ -594,17 +595,22 @@ func (pc peerCall) do(path string, in any) (*callResult, error) {
 	d := &net.Dialer{Timeout: 5 * time.Second}
 	conn, err := tls.DialWithDialer(d, "tcp", pc.addr, tc)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, cs, err
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(pc.timeout))
-	cs := conn.ConnectionState()
+	fail := func(err error) (*tls.Conn, *http.Response, *bufio.Reader, tls.ConnectionState, error) {
+		conn.Close()
+		return nil, nil, nil, cs, err
+	}
+	if pc.timeout > 0 {
+		conn.SetDeadline(time.Now().Add(pc.timeout))
+	}
+	cs = conn.ConnectionState()
 	if !isPQ(cs.CurveID) {
-		return nil, fmt.Errorf("peer did not use a post-quantum key exchange (%v)", cs.CurveID)
+		return fail(fmt.Errorf("peer did not use a post-quantum key exchange (%v)", cs.CurveID))
 	}
 	sig, err := pc.id.signConn("client", cs)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	if f, ok := in.(func(tls.ConnectionState) any); ok {
 		in = f(cs) // body that depends on the handshake (pairing proof)
@@ -614,24 +620,56 @@ func (pc peerCall) do(path string, in any) (*callResult, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(sigHeader, sig)
 	if err := req.Write(conn); err != nil {
-		return nil, err
+		return fail(err)
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return fail(err)
+	}
+	if pc.serverML != nil {
+		if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {
+			return fail(fmt.Errorf("server failed post-quantum authentication: %w", err))
+		}
+	}
+	return conn, resp, br, cs, nil
+}
+
+func (pc peerCall) do(path string, in any) (*callResult, error) {
+	if pc.timeout == 0 {
+		pc.timeout = remoteTimeout + 10*time.Second
+	}
+	conn, resp, _, cs, err := pc.open(path, in)
 	if err != nil {
 		return nil, err
 	}
+	defer conn.Close()
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
 	}
-	res := &callResult{status: resp.StatusCode, body: body, serverEd: peerEd(cs), cs: cs, sig: resp.Header.Get(sigHeader)}
-	if pc.serverML != nil {
-		if err := verifyConn(pc.serverML, "server", cs, res.sig); err != nil {
-			return nil, fmt.Errorf("server failed post-quantum authentication: %w", err)
-		}
+	return &callResult{status: resp.StatusCode, body: body, serverEd: peerEd(cs), cs: cs, sig: resp.Header.Get(sigHeader)}, nil
+}
+
+// stream: like do, but on success hands back the open connection (for attach).
+func (pc peerCall) stream(path string, in any) (net.Conn, *bufio.Reader, error) {
+	pc.timeout = 20 * time.Second // handshake + request only
+	conn, resp, br, _, err := pc.open(path, in)
+	if err != nil {
+		return nil, nil, err
 	}
-	return res, nil
+	if resp.StatusCode != 200 {
+		var e map[string]string
+		json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&e)
+		conn.Close()
+		if e["error"] != "" {
+			return nil, nil, errors.New(e["error"])
+		}
+		return nil, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	conn.SetDeadline(time.Time{})
+	return conn, br, nil
 }
 
 type discovered struct {

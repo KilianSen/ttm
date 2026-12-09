@@ -98,6 +98,7 @@ func runDaemon() error {
 	d.adoptOrStop()
 	d.state.DaemonPID = os.Getpid()
 	nextCheck := time.Now().Add(firstCheckIn)
+	go serveAttachSocket()
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -374,8 +375,8 @@ func claudeArgs(c *Config, h *Host) []string {
 	if h.Mode == "session" {
 		if h.Session != "" {
 			a = append(a, "--resume", h.Session)
-		} else {
-			a = append(a, "--continue")
+		} else if len(transcriptsFor(h.Dir)) > 0 {
+			a = append(a, "--continue") // terminal host: carry on with its conversation
 		}
 		a = append(a, "--remote-control", name)
 	} else {
@@ -431,10 +432,12 @@ func (d *daemon) start(c *Config, h *Host) (*runner, error) {
 			return nil, err
 		}
 		r.pid, r.closer = cmd.Process.Pid, p
-		go io.Copy(logw, p) // drain output; ends when the pty closes
+		tap := newTap(p, logw) // drains output to the log and to attached clients
+		taps.Store(h.Name, tap)
 		go func() {
 			err := cmd.Wait()
 			r.exitMsg = exitString(err)
+			taps.CompareAndDelete(h.Name, tap)
 			p.Close()
 			logw.Close()
 			close(r.done)
