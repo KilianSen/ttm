@@ -573,8 +573,9 @@ func streamPeer(cfg *Config, p *Peer, found []discovered, path string, in any) (
 		}
 		if err != nil {
 			lastErr = err
-			if strings.Contains(err.Error(), "no host") || strings.Contains(err.Error(), "server host") || strings.Contains(err.Error(), "not running") {
-				return nil, nil, err
+			var hs *httpStatusError
+			if errors.As(err, &hs) || errors.Is(err, errNotPairedThere) {
+				return nil, nil, fmt.Errorf("%s: %w", p.Name, err) // a real answer: other addresses won't differ
 			}
 			continue
 		}

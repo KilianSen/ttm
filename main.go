@@ -89,8 +89,10 @@ func main() {
 	case "daemon":
 		switch {
 		case len(args) == 1 && args[0] == "--detach":
-			exe, _ := os.Executable()
-			err = detachDaemon(exe)
+			var exe string
+			if exe, err = os.Executable(); err == nil {
+				err = detachDaemon(exe)
+			}
 		case len(args) == 0:
 			err = runDaemon()
 		default:
@@ -421,9 +423,13 @@ func cmdRestart(args []string) error {
 			return err
 		}
 	}
-	os.MkdirAll(requestDir(), 0o700)
+	if err := os.MkdirAll(requestDir(), 0o700); err != nil {
+		return err
+	}
 	for _, h := range hs {
-		os.WriteFile(filepath.Join(requestDir(), h.Name+".restart"), nil, 0o600)
+		if err := os.WriteFile(filepath.Join(requestDir(), h.Name+".restart"), nil, 0o600); err != nil {
+			return fmt.Errorf("restart %s: %w", h.Name, err)
+		}
 		fmt.Printf("✓ restart requested for %s\n", h.Name)
 	}
 	warnNoDaemon()

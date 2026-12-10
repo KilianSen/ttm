@@ -498,6 +498,9 @@ func TestAdoptParsing(t *testing.T) {
 		"claude mcp serve rc":                            false,
 		"vim rc":                                         false,
 		"claude --model opus rc":                         true,
+		"claude --name rc":                               false,
+		"claude -p fix rc bug":                           false,
+		"claude --name x -- rc":                          false,
 		"claude --model opus mcp serve rc":               false,
 	} {
 		if isServerArgs(args) != ok {
@@ -631,6 +634,7 @@ func TestSignedSumsRefuseDowngrade(t *testing.T) {
 func TestPruneUnpairedClosesStreams(t *testing.T) {
 	ns := &netServer{hj: map[net.Conn]string{}}
 	a, b := net.Pipe()
+	defer a.Close()
 	defer b.Close()
 	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 97))
 	if !ns.trackHijack(a, key) {
@@ -646,11 +650,50 @@ func TestPruneUnpairedClosesStreams(t *testing.T) {
 		t.Fatal("an unpaired computer's stream must be closed")
 	}
 	for i := 0; i < maxAttachStreams; i++ {
-		c, _ := net.Pipe()
+		c, d := net.Pipe()
+		t.Cleanup(func() { c.Close(); d.Close() })
 		ns.trackHijack(c, key)
 	}
-	c, _ := net.Pipe()
+	c, d := net.Pipe()
+	defer c.Close()
+	defer d.Close()
 	if ns.trackHijack(c, key) {
 		t.Fatal("more than maxAttachStreams streams")
+	}
+}
+
+func TestPairLinkAddresses(t *testing.T) {
+	for ip, want := range map[string]int{"192.168.1.5": 0, "10.1.2.3": 0, "100.101.102.103": 1, "8.8.8.8": 2,
+		"2001:db8::1": 3, "127.0.0.1": -1, "169.254.1.1": -1, "fe80::1": -1, "0.0.0.0": -1, "224.0.0.1": -1} {
+		if got := addrTier(net.ParseIP(ip)); got != want {
+			t.Errorf("addrTier(%s) = %d, want %d", ip, got, want)
+		}
+	}
+	for _, n := range []string{"vEthernet (WSL)", "VMware Network Adapter VMnet8", "VirtualBox Host-Only Network", "awdl0", "llw0", "bridge100", "anpi0", "ap1"} {
+		if !virtualIface(n) {
+			t.Errorf("%q should count as virtual", n)
+		}
+	}
+	for _, n := range []string{"Ethernet", "Wi-Fi", "en0", "utun3", "tailscale0", "wlan0"} {
+		if virtualIface(n) {
+			t.Errorf("%q must not count as virtual", n)
+		}
+	}
+	tempHome(t)
+	id, _ := loadIdentity()
+	if l := pairLink(&Config{Prefix: "my pc"}, id, "AAAA-BBBB-CCCC"); strings.Contains(l, "+") || !strings.Contains(l, "name=my%20pc") {
+		t.Fatalf("spaces must be %%20 for iOS: %s", l)
+	}
+}
+
+func TestDamagedIdentityNotReplaced(t *testing.T) {
+	tempHome(t)
+	if _, err := loadIdentity(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(identityPath())
+	os.WriteFile(identityPath(), b[:len(b)-200], 0o600) // truncated ML-DSA block
+	if _, err := loadIdentity(); err == nil {
+		t.Fatal("a truncated identity must not be regenerated silently")
 	}
 }

@@ -23,15 +23,20 @@ func pairLink(cfg *Config, id *identity, code string) string {
 	q.Set("v", "1")
 	q.Set("name", cfg.Prefix)
 	q.Set("code", code)
-	q.Set("addr", strings.Join(localAddrs(cfg.port()), ","))
+	if addrs := localAddrs(cfg.port()); len(addrs) > 0 {
+		q.Set("addr", strings.Join(addrs, ","))
+	}
 	q.Set("kc", base64.RawURLEncoding.EncodeToString(kc[:]))
 	q.Set("km", base64.RawURLEncoding.EncodeToString(km[:]))
-	return "ttm://pair?" + q.Encode()
+	// %20, not +: iOS URLComponents doesn't decode + as a space
+	return "ttm://pair?" + strings.ReplaceAll(q.Encode(), "+", "%20")
 }
 
-// localAddrs: this computer's LAN addresses (up, not loopback/link-local), IPv4 first.
+// localAddrs: this computer's LAN addresses (up, not loopback/link-local, no
+// virtual adapters), most likely reachable first: private IPv4 (RFC 1918),
+// Tailscale/CGNAT, other IPv4, then global IPv6. At most 4, to keep the QR small.
 func localAddrs(port int) []string {
-	var v4, v6 []string
+	var tiers [4][]string
 	ifs, _ := net.Interfaces()
 	for _, in := range ifs {
 		if in.Flags&net.FlagUp == 0 || in.Flags&net.FlagLoopback != 0 || virtualIface(in.Name) {
@@ -40,19 +45,38 @@ func localAddrs(port int) []string {
 		addrs, _ := in.Addrs()
 		for _, a := range addrs {
 			ipn, ok := a.(*net.IPNet)
-			if !ok || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
+			if !ok {
 				continue
 			}
-			hp := net.JoinHostPort(ipn.IP.String(), strconv.Itoa(port))
-			if ipn.IP.To4() != nil {
-				v4 = append(v4, hp)
-			} else if ipn.IP.IsGlobalUnicast() {
-				v6 = append(v6, hp)
+			if t := addrTier(ipn.IP); t >= 0 {
+				tiers[t] = append(tiers[t], net.JoinHostPort(ipn.IP.String(), strconv.Itoa(port)))
 			}
 		}
 	}
-	out := append(v4, v6...)
-	return out[:min(len(out), 4)] // keep the QR code small
+	var out []string
+	for _, t := range tiers {
+		out = append(out, t...)
+	}
+	return out[:min(len(out), 4)]
+}
+
+var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// addrTier ranks an address for the pairing link (-1: never useful to a phone).
+func addrTier(ip net.IP) int {
+	switch {
+	case ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast():
+		return -1
+	case ip.To4() != nil && ip.IsPrivate():
+		return 0
+	case ip.To4() != nil && cgnat.Contains(ip):
+		return 1 // Tailscale
+	case ip.To4() != nil:
+		return 2
+	case ip.IsGlobalUnicast():
+		return 3
+	}
+	return -1
 }
 
 // renderQR draws a QR code with half-block characters (two modules per line),
@@ -70,7 +94,7 @@ func renderQR(text string) (string, error) {
 	n := c.Size + 2*quiet
 	var b strings.Builder
 	for y := 0; y < n; y += 2 {
-		b.WriteString("\x1b[30;47m") // black on white
+		b.WriteString("\x1b[30;107m") // black on bright white
 		for x := 0; x < n; x++ {
 			top, bottom := dark(x, y), dark(x, y+1)
 			switch {
@@ -92,7 +116,11 @@ func renderQR(text string) (string, error) {
 // virtualIface: container/VM bridges a phone can never reach.
 func virtualIface(name string) bool {
 	n := strings.ToLower(name)
-	for _, p := range []string{"docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "cni", "flannel", "podman", "lxc", "vethernet (wsl"} {
+	for _, p := range []string{
+		"docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "cni", "flannel", "podman", "lxc", // Linux
+		"vethernet (", "vmware", "virtualbox", "hyper-v", // Windows (Hyper-V/WSL, VMware, VirtualBox)
+		"awdl", "llw", "bridge", "anpi", "ap1", // macOS (AirDrop, internal, hotspot); utun stays: Tailscale uses it
+	} {
 		if strings.HasPrefix(n, p) {
 			return true
 		}

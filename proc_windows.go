@@ -60,7 +60,9 @@ func procStop(pid int, grace time.Duration) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	quiet(exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))).Run()
+	if procAlive(pid) { // its pid may be reused once it's gone: never force-kill a stranger's tree
+		quiet(exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))).Run()
+	}
 }
 
 func quiet(c *exec.Cmd) *exec.Cmd {

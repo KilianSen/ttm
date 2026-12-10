@@ -448,10 +448,16 @@ func cmdUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
+	if nv == "" { // another updater (the daemon?) installed it while we waited
+		fmt.Println("✓ already up to date (installed meanwhile)")
+		return nil
+	}
 	fmt.Println("✓ updated", selfPath(), "to", nv)
 	if daemonPID() != 0 {
 		os.MkdirAll(requestDir(), 0o700)
-		os.WriteFile(filepath.Join(requestDir(), "_daemon.reexec"), nil, 0o600)
+		if err := os.WriteFile(filepath.Join(requestDir(), "_daemon.reexec"), nil, 0o600); err != nil {
+			return fmt.Errorf("updated, but could not ask the daemon to restart (run `ttm restart`?): %w", err)
+		}
 		fmt.Println("✓ daemon restarting on the new version (running sessions stay connected)")
 	}
 	return nil

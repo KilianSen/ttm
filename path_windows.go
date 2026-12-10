@@ -21,7 +21,15 @@ func enableVTOutput() func() {
 		return func() {}
 	}
 	windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-	return func() { windows.SetConsoleMode(h, mode) }
+	// classic conhost may use an OEM code page: UTF-8 for the QR's block characters
+	cp, cpErr := windows.GetConsoleOutputCP()
+	windows.SetConsoleOutputCP(65001)
+	return func() {
+		windows.SetConsoleMode(h, mode)
+		if cpErr == nil {
+			windows.SetConsoleOutputCP(cp)
+		}
+	}
 }
 
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`

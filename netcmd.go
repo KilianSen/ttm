@@ -235,7 +235,8 @@ func cmdPair(args []string) error {
 			continue
 		}
 		if r.Error != "" {
-			return errors.New(r.Error)
+			lastErr = fmt.Errorf("%s: %s", a, r.Error) // could be an impostor with the same name: try the others
+			continue
 		}
 		if res.status != 200 {
 			lastErr = fmt.Errorf("%s: HTTP %d", a, res.status)

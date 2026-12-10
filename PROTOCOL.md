@@ -55,7 +55,10 @@ This order matters even though TLS is already encrypted. If someone could break 
 | 403 **without** signature | You're not paired on that side (unpaired or reinstalled). Pair again. |
 | 404 on `/v1/auth` | The server runs TTM older than 0.8 |
 | 426 | The handshake didn't use a post-quantum group |
-| 429 | Too many failed requests from your address. Retry later. |
+| 429 **without** signature | Too many failed requests from your address (IPv6: your /64). Retry later. |
+| 429 **with** signature | `/v1/exec` is busy: 4 commands are already running there. Verify the signature, then retry. |
+| 503 + signature on `/v1/attach` | 16 attach streams are already open on that computer. Retry later. |
+| Other non-200 **with** signature | A real answer from the paired computer (`{"error": …}`): show it, and don't retry its other addresses. |
 
 ## 5. Endpoints
 

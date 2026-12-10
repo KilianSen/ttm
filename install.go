@@ -64,7 +64,10 @@ func copySelf(dst string) error {
 	if err != nil {
 		return err
 	}
-	os.Chmod(tmp, 0o755)
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	return replaceBinary(tmp, dst)
 }
 

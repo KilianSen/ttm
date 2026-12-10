@@ -173,6 +173,8 @@ func removePidIfOurs() {
 // adopted, so updates don't interrupt sessions; anything else is stopped, so we
 // never run two servers in the same directory.
 func (d *daemon) adoptOrStop() {
+	var wg sync.WaitGroup
+	defer wg.Wait() // leftovers are stopped in parallel
 	for name, hs := range d.state.Hosts {
 		pid := hs.PID
 		hs.PID, hs.Status = 0, "stopped"
@@ -197,11 +199,20 @@ func (d *daemon) adoptOrStop() {
 			continue
 		}
 		log.Printf("[%s] stopping leftover process %d from previous daemon", name, pid)
-		if h != nil && h.Mode == "session" {
-			procTerminate(pid, stopGrace)
-		} else {
-			procStop(pid, stopGrace)
+		session := h != nil && h.Mode == "session"
+		if h == nil { // removed from config meanwhile: the recorded spec knows its mode
+			var sp struct{ H Host }
+			session = json.Unmarshal([]byte(hs.Spec), &sp) == nil && sp.H.Mode == "session"
 		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if session {
+				procTerminate(pid, stopGrace) // interactive claude ignores SIGINT
+			} else {
+				procStop(pid, stopGrace)
+			}
+		}()
 	}
 }
 
@@ -377,6 +388,7 @@ func (d *daemon) reloadConfig() {
 		log.Printf("config reloaded")
 	}
 	d.cfg, d.cfgSum = &c, sum
+	d.netRetry = time.Time{} // e.g. a port change: try the network again right away
 	if d.net != nil {
 		d.net.pruneUnpaired(&c)
 	}
@@ -646,6 +658,9 @@ func (l *cappedLog) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		l.f, l.n = f, 0
+		if st, err := f.Stat(); err == nil {
+			l.n = st.Size() // the file may still be there (its rename failed)
+		}
 	}
 	if l.n+int64(len(p)) > maxLogBytes {
 		l.f.Close()

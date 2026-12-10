@@ -117,23 +117,47 @@ func excludedPIDs(procs []procEntry) map[int]bool {
 func isServerArgs(args string) bool {
 	f := strings.Fields(args)
 	sawClaude := false
-	for _, a := range f {
-		if strings.Contains(strings.ToLower(filepath.Base(a)), "claude") || strings.Contains(strings.ToLower(a), "/claude") || strings.Contains(strings.ToLower(a), `\claude`) {
-			sawClaude = true
+	for i := 0; i < len(f); i++ {
+		a := f[i]
+		if !sawClaude {
+			l := strings.ToLower(a)
+			sawClaude = strings.Contains(strings.ToLower(filepath.Base(a)), "claude") || strings.Contains(l, "/claude") || strings.Contains(l, `\claude`)
 			continue
 		}
-		if sawClaude && (a == "remote-control" || a == "rc") {
-			return true // also after global flags with values: claude --model x rc
-		}
-		if sawClaude && claudeSubcommands[a] {
-			return false // some other subcommand (claude mcp serve rc)
+		switch {
+		case a == "--" || a == "-p" || a == "--print":
+			return false // the rest is a prompt: claude -p "fix rc bug"
+		case strings.HasPrefix(a, "-"):
+			if claudeValueFlags[a] {
+				i++ // skip its value: claude --name rc
+			}
+		case strings.HasSuffix(a, ".js") || strings.HasSuffix(a, ".mjs"):
+			// node wrapper: node …/claude/cli.js rc
+		default:
+			return a == "remote-control" || a == "rc" // the first positional is the subcommand
 		}
 	}
 	return false
 }
 
-var claudeSubcommands = map[string]bool{"mcp": true, "config": true, "doctor": true, "update": true,
-	"install": true, "plugin": true, "plugins": true, "auth": true, "agents": true, "setup-token": true, "migrate-installer": true}
+// claudeValueFlags: global claude flags that take a separate value.
+var claudeValueFlags = map[string]bool{"--name": true, "-n": true, "--model": true, "--resume": true, "-r": true,
+	"--permission-mode": true, "--session-id": true, "--settings": true, "--add-dir": true, "--agent": true,
+	"--agents": true, "--append-system-prompt": true, "--system-prompt": true, "--allowedTools": true,
+	"--allowed-tools": true, "--disallowedTools": true, "--disallowed-tools": true, "--mcp-config": true,
+	"--output-format": true, "--input-format": true, "--fallback-model": true, "--remote-control": true,
+	"--spawn": true, "--capacity": true, "--setting-sources": true, "--plugin-dir": true}
+
+// hostNameTaken: is name used already (case-insensitively on Windows, where
+// log files and the like would collide)?
+func hostNameTaken(c *Config, name string) bool {
+	for _, x := range c.Hosts {
+		if x.Name == name || (runtime.GOOS == "windows" && strings.EqualFold(x.Name, name)) {
+			return true
+		}
+	}
+	return false
+}
 
 // samePath compares folders the way the OS does (case-insensitive on Windows).
 func samePath(a, b string) bool {
@@ -195,6 +219,7 @@ func findAdoptable() []adoptable {
 		if c.Kind != "interactive" {
 			continue
 		}
+		delete(servers, c.PID) // registered as an interactive session: not a server, never listed twice
 		var started time.Time
 		if c.StartedMS > 0 {
 			started = time.UnixMilli(c.StartedMS)
@@ -224,6 +249,8 @@ func cmdAdopt(args []string) error {
 		case a == "--name" && i+1 < len(args):
 			i++
 			name = args[i]
+		case strings.HasPrefix(a, "--name="):
+			name = strings.TrimPrefix(a, "--name=")
 		case !strings.HasPrefix(a, "-") && target == "":
 			target = a
 		default:
@@ -285,10 +312,8 @@ func cmdAdopt(args []string) error {
 	if reservedName(n) {
 		return fmt.Errorf("%q is a reserved name; use --name", n)
 	}
-	for _, x := range cfg.Hosts {
-		if x.Name == n || (runtime.GOOS == "windows" && strings.EqualFold(x.Name, n)) {
-			return fmt.Errorf("a host named %q already exists (use --name)", x.Name)
-		}
+	if hostNameTaken(cfg, n) {
+		return fmt.Errorf("a host named %q already exists (use --name)", n)
 	}
 	if d, err := absDir(a.Dir); err == nil {
 		a.Dir = d // same spelling as hosts added with `ttm add`
@@ -350,7 +375,7 @@ func cmdAdopt(args []string) error {
 		return fmt.Errorf("pid %d did not exit; nothing adopted", pid)
 	}
 	cfg, err = updateConfig(func(c *Config) error {
-		if c.host(h.Name) != nil {
+		if hostNameTaken(c, h.Name) {
 			return fmt.Errorf("a host named %q appeared meanwhile; process %d was stopped but not adopted: `ttm add`/`ttm resume` it under another name", h.Name, pid)
 		}
 		c.Hosts = append(c.Hosts, h)

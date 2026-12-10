@@ -179,8 +179,8 @@ func loadIdentity() (*identity, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	blocks := 0
-	for rest := b; ; {
+	blocks, rest := 0, b
+	for {
 		var blk *pem.Block
 		blk, rest = pem.Decode(rest)
 		if blk == nil {
@@ -205,6 +205,10 @@ func loadIdentity() (*identity, error) {
 	}
 	if id.cl != nil && id.ml != nil {
 		return id, nil
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		// a truncated or damaged block: never regenerate a key from that silently
+		return nil, fmt.Errorf("%s is damaged; move it away to create a new identity (then re-pair)", identityPath())
 	}
 	if blocks == 0 && len(bytes.TrimSpace(b)) > 0 {
 		// never silently replace an identity we can't read: paired computers would lose us
@@ -742,20 +746,20 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, pairResp{Error: "bad request"}) // malformed: the code stays valid
 		return
 	}
-	// Whether pairing is open is nobody's business but a code holder's: with no
-	// active code the answer is the same as for a wrong code.
-	if ps.Code == "" || time.Now().After(ps.Expires) {
-		ns.unauth.fail(r)
-		log.Printf("net: pairing attempt from %s while not accepting pairing", r.RemoteAddr)
-		writeJSON(w, 403, pairResp{Error: errWrongPairCode})
-		return
-	}
 	serverCl, serverML := ns.id.clPub(), ns.id.mlPub()
 	clientCl := peerClassical(*r.TLS)
 	clientML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), req.MLDSAKey)
 	if clientCl == nil || err != nil {
 		ns.unauth.fail(r)
 		writeJSON(w, 400, pairResp{Error: "bad request"})
+		return
+	}
+	// Whether pairing is open is nobody's business but a code holder's: with no
+	// active code the answer is the same as for a wrong code.
+	if ps.Code == "" || time.Now().After(ps.Expires) {
+		ns.unauth.fail(r)
+		log.Printf("net: pairing attempt from %s while not accepting pairing", r.RemoteAddr)
+		writeJSON(w, 403, pairResp{Error: errWrongPairCode})
 		return
 	}
 	// At most 5 well-formed guesses per code (60 bits: guessing is hopeless either
@@ -1008,13 +1012,24 @@ func (pc peerCall) stream(path string, in any) (net.Conn, *bufio.Reader, error) 
 		var e map[string]string
 		json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&e)
 		conn.Close()
-		if e["error"] != "" {
-			return nil, nil, errors.New(e["error"])
-		}
-		return nil, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, nil, &httpStatusError{Status: resp.StatusCode, Msg: e["error"]}
 	}
 	conn.SetDeadline(time.Time{})
 	return conn, br, nil
+}
+
+// httpStatusError: the (authenticated) other computer answered, but not with
+// 200. It's a real answer, so there's no point trying its other addresses.
+type httpStatusError struct {
+	Status int
+	Msg    string
+}
+
+func (e *httpStatusError) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return fmt.Sprintf("HTTP %d", e.Status)
 }
 
 type discovered struct {

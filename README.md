@@ -39,7 +39,7 @@ The daemon checks GitHub releases every 6 hours and updates itself. A release is
 
 The install scripts check the SHA-256 checksum over HTTPS. They don't check the signature: the first install trusts GitHub, and every update after that is verified.
 
-To release a new version, push a tag: `git tag v0.2.0 && git push --tags`. The GitHub Actions workflow builds all six binaries along with `SHA256SUMS` and the install scripts.
+To release a new version, push a tag: `git tag v0.2.0 && git push --tags`. The GitHub Actions workflow builds all six binaries along with `SHA256SUMS`, its signature `SHA256SUMS.sig` (from the `TTM_SIGNING_SEED` secret) and the install scripts.
 
 ## Looking into a session from a terminal
 

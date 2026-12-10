@@ -49,8 +49,10 @@ func TestAuthAbortsBeforeRequest(t *testing.T) {
 		mu.Lock()
 		seen = append(seen, r.URL.Path+" "+string(body))
 		mu.Unlock()
-		// sign with `signer`: the real server key when signer == server
+		// sign with `signer`: the real server key once the test swaps it in
+		mu.Lock()
 		sig, _ := signer.signConn("server", *r.TLS)
+		mu.Unlock()
 		w.Header().Set(sigHeader, sig)
 		w.Write([]byte(`{"output":"ok"}`))
 	})
@@ -79,7 +81,9 @@ func TestAuthAbortsBeforeRequest(t *testing.T) {
 		t.Fatalf("the request leaked to an unauthenticated server:\n%s", got)
 	}
 	// positive control: the genuine server gets /v1/auth, then the request
+	mu.Lock()
 	signer.ml = server.ml
+	mu.Unlock()
 	if err := call(); err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +117,7 @@ func TestTapFanOut(t *testing.T) {
 	}
 	attach := func(interactive bool) viewer {
 		a, b := net.Pipe()
+		t.Cleanup(func() { a.Close(); b.Close() }) // ends serve and the reader
 		go tap.serve(a, interactive, 80, 24)
 		v := viewer{b, make(chan string, 1)}
 		go func() {
@@ -125,7 +130,8 @@ func TestTapFanOut(t *testing.T) {
 				}
 				if typ == frameData {
 					acc.Write(data)
-					if bytes.Contains(acc.Bytes(), []byte("got-")) {
+					// the whole line, even if the pty splits it across reads
+					if i := bytes.Index(acc.Bytes(), []byte("got-")); i >= 0 && bytes.IndexByte(acc.Bytes()[i:], '\n') > 0 {
 						v.out <- acc.String()
 						return
 					}
