@@ -292,7 +292,7 @@ func writeControlDir(bin string) error {
 	// prompt in the app, so a confused or prompt-injected session can't act alone.
 	var allow []string
 	for _, prog := range []string{"ttm", filepath.ToSlash(bin)} {
-		for _, sub := range []string{"ls", "logs", "sessions", "peers", "doctor", "version", "adopt --list", "update --check"} {
+		for _, sub := range []string{"ls", "logs", "sessions", "peers", "doctor", "version", "adopt --list", "attach --list", "update --check"} {
 			allow = append(allow, fmt.Sprintf("Bash(%s %s:*)", prog, sub))
 		}
 	}

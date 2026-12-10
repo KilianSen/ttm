@@ -757,7 +757,8 @@ func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, execResp{Error: "bad request", Code: 2})
 		return
 	}
-	if !remoteAllowed[req.Args[0]] {
+	listOnly := req.Args[0] == "attach" && slices.Contains(req.Args, "--list") // streaming attach has its own endpoint
+	if !remoteAllowed[req.Args[0]] && !listOnly {
 		writeJSON(w, 403, execResp{Error: fmt.Sprintf("%q can't be run remotely", req.Args[0]), Code: 2})
 		return
 	}

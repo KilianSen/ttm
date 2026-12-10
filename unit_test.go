@@ -717,7 +717,7 @@ func TestControlSessionAllowlistIsReadOnly(t *testing.T) {
 		t.Fatalf("settings.json: %v %s", err, b)
 	}
 	readOnly := map[string]bool{"ls": true, "logs": true, "sessions": true, "peers": true, "doctor": true,
-		"version": true, "adopt --list": true, "update --check": true}
+		"version": true, "adopt --list": true, "attach --list": true, "update --check": true}
 	for _, rule := range st.Permissions.Allow {
 		inner, ok := strings.CutPrefix(rule, "Bash(")
 		inner, ok2 := strings.CutSuffix(inner, ":*)")

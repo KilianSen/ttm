@@ -50,6 +50,7 @@ There are two kinds of hosts:
 You can attach to terminal hosts and pinned conversations from any terminal, locally or from a paired computer:
 
 ```sh
+ttm attach --list              # which hosts you can attach to (terminal and pinned ones)
 ttm attach api                 # interactive: see the live session and type into it
 ttm attach api --view          # watch only; keystrokes are ignored
 ttm @office-pc attach api      # same, on another computer (over the post-quantum connection)
@@ -109,6 +110,10 @@ ttm update [--check] [--force]
 ttm net [on [--port N] [--bind IP] | off]
 ttm trust DIR
 ttm sessions NAME|DIR          saved conversations for that folder
+
+Listing commands take --json for scripts and other tools (the iOS app, say):
+ls, sessions, attach --list, adopt --list and peers. All but peers also work
+over the network: ttm @office-pc sessions api --json.
 ttm resume NAME [ID|latest] [--as NEW]
 ttm doctor                     claude, login, daemon, trust, sign-in expiry
 ttm uninstall

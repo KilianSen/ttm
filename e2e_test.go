@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -109,6 +110,13 @@ func TestE2EPeers(t *testing.T) {
 	}
 	if out, err := run(b, "@alpha", "version"); err != nil || !strings.HasPrefix(out, "ttm ") {
 		t.Fatalf("remote version: %v\n%s", err, out)
+	}
+	// listing commands give JSON remotely too; attach --list is allowed, a real attach isn't an exec
+	if out, err := run(b, "@alpha", "attach", "--list", "--json"); err != nil || !json.Valid([]byte(out)) || !strings.HasPrefix(strings.TrimSpace(out), "[") {
+		t.Fatalf("remote attach --list --json: %v\n%s", err, out)
+	}
+	if out, err := run(b, "@alpha", "peers", "--json"); err == nil || !strings.Contains(out, "can't be run remotely") {
+		t.Fatalf("peers must stay local-only: %v\n%s", err, out)
 	}
 	// path traversal via a remote `logs` call is refused
 	os.WriteFile(filepath.Join(dir, "secret.log"), []byte("TOPSECRET\n"), 0o600)

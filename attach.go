@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	pty "github.com/aymanbagabas/go-pty"
@@ -394,7 +395,58 @@ func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 
 // ---- client side ----
 
+// cmdAttachList: the hosts `ttm attach` can open (terminal/pinned hosts).
+func cmdAttachList(asJSON bool) error {
+	cfg := mustConfig()
+	st := loadState()
+	type entry struct {
+		Name       string `json:"name"`
+		AppName    string `json:"app_name"`
+		Dir        string `json:"dir"`
+		Status     string `json:"status"`
+		PID        int    `json:"pid,omitempty"`
+		Session    string `json:"session,omitempty"` // pinned conversation id
+		Attachable bool   `json:"attachable"`
+	}
+	out := []entry{}
+	for _, h := range cfg.Hosts {
+		if h.Mode != "session" {
+			continue
+		}
+		e := entry{Name: h.Name, AppName: cfg.displayName(h), Dir: h.Dir, Status: "stopped", Session: h.Session}
+		if hs := st.Hosts[h.Name]; hs != nil {
+			e.Status, e.PID = hs.Status, hs.PID
+		}
+		e.Attachable = e.Status == "running" && daemonPID() != 0
+		out = append(out, e)
+	}
+	if asJSON {
+		return printJSON(out)
+	}
+	if len(out) == 0 {
+		fmt.Println("no attachable hosts (only terminal hosts can be attached: `ttm add DIR --terminal`, `ttm resume`, `ttm adopt`)")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSTATUS\tSESSION\tDIR")
+	for _, e := range out {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Name, e.Status, e.Session[:min(8, len(e.Session))], e.Dir)
+	}
+	return tw.Flush()
+}
+
 func cmdAttach(args []string, peer string) error {
+	args, list := cutFlag(args, "--list")
+	args, asJSON := cutFlag(args, "--json")
+	if list {
+		if len(args) > 0 {
+			return errors.New("usage: ttm [@PC] attach --list [--json]")
+		}
+		return cmdAttachList(asJSON) // remote --list goes through /v1/exec (see cmdRemote)
+	}
+	if asJSON {
+		return errors.New("--json goes with --list")
+	}
 	view := false
 	var name string
 	for _, a := range args {
@@ -404,11 +456,11 @@ func cmdAttach(args []string, peer string) error {
 		case !strings.HasPrefix(a, "-") && name == "":
 			name = a
 		default:
-			return errors.New("usage: ttm [@PC] attach NAME [--view]")
+			return errors.New("usage: ttm [@PC] attach NAME [--view]   |   ttm [@PC] attach --list [--json]")
 		}
 	}
 	if name == "" {
-		return errors.New("usage: ttm [@PC] attach NAME [--view]")
+		return errors.New("usage: ttm [@PC] attach NAME [--view]   |   ttm [@PC] attach --list [--json]")
 	}
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {

@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,7 @@ func cmdRemote(target string, args []string) error {
 	if os.Getenv("TTM_REMOTE_FROM") != "" {
 		return errors.New("remote commands can't be chained")
 	}
-	if args[0] == "attach" {
+	if args[0] == "attach" && !slices.Contains(args, "--list") {
 		if target == "all" {
 			return errors.New("attach to one computer at a time")
 		}
@@ -94,13 +95,64 @@ func runSelf(args []string) (string, int) {
 	return string(out), 0
 }
 
-func cmdPeers() error {
+func cmdPeers(args []string) error {
+	args, asJSON := cutFlag(args, "--json")
+	if len(args) > 0 {
+		return errors.New("usage: ttm peers [--json]")
+	}
 	cfg := mustConfig()
 	id, err := loadIdentity()
 	if err != nil {
 		return err
 	}
 	me := id.clPub()
+	found := discover(2 * time.Second)
+	infos := make([]peerInfo, len(cfg.Peers))
+	var wg sync.WaitGroup
+	for i, p := range cfg.Peers {
+		wg.Add(1)
+		go func() { // probe all peers at once: one slow computer doesn't stall the table
+			defer wg.Done()
+			infos[i] = probePeer(cfg, p, found)
+		}()
+	}
+	wg.Wait()
+	type discoveredInfo struct {
+		Name    string   `json:"name"`
+		Version string   `json:"version"`
+		Addrs   []string `json:"addresses"`
+		ID      string   `json:"id"`
+	}
+	unpaired := []discoveredInfo{}
+	for _, d := range found {
+		cl, _ := base64.StdEncoding.DecodeString(d.PubKey)
+		if bytes.Equal(cl, me) || cfg.peerByKey(cl) != nil {
+			continue
+		}
+		unpaired = append(unpaired, discoveredInfo{d.Name, d.Version, d.Addrs, d.PubKey})
+	}
+	if asJSON {
+		return printJSON(struct {
+			Self struct {
+				Name       string `json:"name"`
+				ID         string `json:"id"`
+				NetEnabled bool   `json:"network_enabled"`
+				Port       int    `json:"port"`
+				Bind       string `json:"bind,omitempty"`
+			} `json:"self"`
+			Peers      []peerInfo       `json:"peers"`
+			Discovered []discoveredInfo `json:"discovered_unpaired"`
+		}{
+			Self: struct {
+				Name       string `json:"name"`
+				ID         string `json:"id"`
+				NetEnabled bool   `json:"network_enabled"`
+				Port       int    `json:"port"`
+				Bind       string `json:"bind,omitempty"`
+			}{cfg.Prefix, id.fingerprint(), cfg.Net.Enabled, cfg.port(), cfg.Net.Bind},
+			Peers: infos, Discovered: unpaired,
+		})
+	}
 	state := "off (`ttm pair --accept` or `ttm net on` to enable)"
 	if cfg.Net.Enabled {
 		state = fmt.Sprintf("on, port %d", cfg.port())
@@ -108,31 +160,16 @@ func cmdPeers() error {
 	fmt.Printf("this computer: %s  id %s  network %s\n", cfg.Prefix, id.fingerprint(), state)
 	fmt.Println("security: TLS 1.3 with hybrid post-quantum key exchange; ECDSA P-384 + ML-DSA-65 identities")
 	fmt.Println()
-	found := discover(2 * time.Second)
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "PEER\tSTATUS\tVERSION\tADDRESS\tKEY EXCHANGE\tID")
-	rows := make([]string, len(cfg.Peers))
-	var wg sync.WaitGroup
-	for i, p := range cfg.Peers {
-		wg.Add(1)
-		go func() { // probe all peers at once: one slow computer doesn't stall the table
-			defer wg.Done()
-			rows[i] = peerRow(cfg, p, found)
-		}()
+	for _, p := range infos {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.Status, p.Version, p.Address, p.KeyExchange, p.ID)
 	}
-	wg.Wait()
-	for _, r := range rows {
-		fmt.Fprint(tw, r)
-	}
-	for _, d := range found {
-		ed, _ := base64.StdEncoding.DecodeString(d.PubKey)
-		if bytes.Equal(ed, me) || cfg.peerByKey(ed) != nil {
-			continue
-		}
+	for _, d := range unpaired {
 		fmt.Fprintf(tw, "%s\tnot paired\t%s\t%s\t\t\n", d.Name, d.Version, d.Addrs[0])
 	}
 	tw.Flush()
-	if len(cfg.Peers) == 0 && len(found) == 0 {
+	if len(infos) == 0 && len(unpaired) == 0 {
 		fmt.Println("(no peers yet and none found on this network)")
 	}
 	return nil
@@ -419,7 +456,17 @@ func enableNet(cfg *Config) error {
 
 func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
 
-func peerRow(cfg *Config, p *Peer, found []discovered) string {
+type peerInfo struct {
+	Name        string `json:"name"`
+	Status      string `json:"status"` // online | unreachable | re-pair needed | client only (app) | unpaired on their side | AUTH FAILED: … | error (HTTP n)
+	Version     string `json:"version,omitempty"`
+	Address     string `json:"address,omitempty"`
+	KeyExchange string `json:"key_exchange,omitempty"`
+	ID          string `json:"id"` // fingerprint
+	Paired      string `json:"paired,omitempty"`
+}
+
+func probePeer(cfg *Config, p *Peer, found []discovered) peerInfo {
 	ed, _ := base64.StdEncoding.DecodeString(p.PubKey)
 	ml, _ := base64.StdEncoding.DecodeString(p.MLDSAKey)
 	status, ver, addr, kex := "unreachable", "", "", ""
@@ -444,5 +491,5 @@ func peerRow(cfg *Config, p *Peer, found []discovered) string {
 	if addr == "" && len(p.Addrs) > 0 {
 		addr = p.Addrs[0]
 	}
-	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, status, ver, addr, kex, fingerprint(ed, ml))
+	return peerInfo{Name: p.Name, Status: status, Version: ver, Address: addr, KeyExchange: kex, ID: fingerprint(ed, ml), Paired: p.Paired}
 }

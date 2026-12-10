@@ -238,12 +238,14 @@ func findAdoptable() []adoptable {
 }
 
 func cmdAdopt(args []string) error {
-	list, yes := false, false
+	list, yes, asJSON := false, false, false
 	var name, target string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--list" || a == "-l":
 			list = true
+		case a == "--json":
+			asJSON = true
 		case a == "--yes" || a == "-y":
 			yes = true
 		case a == "--name" && i+1 < len(args):
@@ -254,11 +256,40 @@ func cmdAdopt(args []string) error {
 		case !strings.HasPrefix(a, "-") && target == "":
 			target = a
 		default:
-			return errors.New("usage: ttm adopt --list   |   ttm adopt PID [--name N] [--yes]")
+			return errors.New("usage: ttm adopt --list [--json]   |   ttm adopt PID [--name N] [--yes]")
 		}
 	}
 	found := findAdoptable()
+	if asJSON && !list && target != "" {
+		return errors.New("--json goes with --list")
+	}
 	if list || target == "" {
+		if asJSON {
+			type child struct {
+				PID     int    `json:"pid"`
+				Session string `json:"session"`
+				Dir     string `json:"dir"`
+				Name    string `json:"name,omitempty"`
+			}
+			type entry struct {
+				PID      int       `json:"pid"`
+				Kind     string    `json:"kind"` // terminal | server
+				Dir      string    `json:"dir"`
+				Name     string    `json:"name,omitempty"`
+				Session  string    `json:"session,omitempty"`
+				Started  time.Time `json:"started,omitzero"`
+				Children []child   `json:"sessions,omitempty"` // server: sessions it spawned
+			}
+			out := []entry{}
+			for _, a := range found {
+				e := entry{PID: a.PID, Kind: a.Kind, Dir: a.Dir, Name: a.Name, Session: a.Session, Started: a.Started}
+				for _, c := range a.Children {
+					e.Children = append(e.Children, child{c.PID, c.SessionID, c.Cwd, c.Name})
+				}
+				out = append(out, e)
+			}
+			return printJSON(out)
+		}
 		if len(found) == 0 {
 			fmt.Println("no Claude processes outside TTM found")
 			return nil

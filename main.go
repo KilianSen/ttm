@@ -32,22 +32,24 @@ Hosts:
   ttm ls [--json]            list hosts and their status
   ttm start|stop|restart NAME|all
   ttm logs NAME [-n LINES] [-f]
-  ttm adopt --list           Claude processes running outside TTM
+  ttm adopt --list [--json]  Claude processes running outside TTM
   ttm adopt PID [--name N] [--yes]
                              take one over: a terminal session becomes a pinned,
                              attachable host; a remote-control server is restarted
                              under TTM (its sessions reconnect)
   ttm attach NAME [--view]   look into / type into a terminal or pinned session
+  ttm attach --list [--json] hosts you can attach to
                              (Ctrl+] detaches; the session keeps running)
   ttm @PC attach NAME        same, on another computer
   ttm trust DIR              trust DIR and everything below it for Claude Code
-  ttm sessions NAME|DIR      conversations saved on disk for that folder
+  ttm sessions NAME|DIR [--json]
+                             conversations saved on disk for that folder
   ttm resume NAME [ID|latest] [--as NEWNAME]
                              keep one conversation alive as its own host,
                              resumable after any outage (not just 4 hours)
 
 Other computers (paired peer-to-peer, found via mDNS on the local network):
-  ttm peers                  this computer's id, paired and discovered computers
+  ttm peers [--json]         this computer's id, paired and discovered computers
   ttm pair --accept          show a one-time code on this computer...
   ttm pair PC|HOST CODE      ...and enter it on the other one
   ttm @PC <command>          run any host command on a paired computer,
@@ -140,7 +142,7 @@ func main() {
 	case "attach":
 		err = cmdAttach(args, "")
 	case "peers":
-		err = cmdPeers()
+		err = cmdPeers(args)
 	case "pair":
 		err = cmdPair(args)
 	case "unpair":
@@ -639,14 +641,33 @@ func dirFor(cfg *Config, arg string) (string, *Host, error) {
 }
 
 func cmdSessions(args []string) error {
+	args, asJSON := cutFlag(args, "--json")
 	if len(args) != 1 {
-		return errors.New("usage: ttm sessions NAME|DIR")
+		return errors.New("usage: ttm sessions NAME|DIR [--json]")
 	}
 	dir, _, err := dirFor(mustConfig(), args[0])
 	if err != nil {
 		return err
 	}
 	ts := transcriptsFor(dir, 20)
+	if asJSON {
+		type session struct {
+			ID         string    `json:"id"`
+			LastActive time.Time `json:"last_active"`
+			Title      string    `json:"title"`
+		}
+		out := struct {
+			Dir      string    `json:"dir"`
+			Sessions []session `json:"sessions"`
+		}{Dir: dir, Sessions: []session{}}
+		for i, t := range ts {
+			if i >= 20 {
+				break
+			}
+			out.Sessions = append(out.Sessions, session{t.ID, t.Modified, t.Title})
+		}
+		return printJSON(out)
+	}
 	if len(ts) == 0 {
 		fmt.Println("no saved conversations for", dir)
 		return nil
@@ -783,4 +804,28 @@ func onPath(dir string) bool {
 		}
 	}
 	return false
+}
+
+// printJSON writes v as indented JSON (the --json output of listing commands).
+func printJSON(v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(b))
+	return nil
+}
+
+// cutFlag removes every occurrence of flag from args and reports whether it was there.
+func cutFlag(args []string, flag string) ([]string, bool) {
+	var out []string
+	found := false
+	for _, a := range args {
+		if a == flag {
+			found = true
+		} else {
+			out = append(out, a)
+		}
+	}
+	return out, found
 }
