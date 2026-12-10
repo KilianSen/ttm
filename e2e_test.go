@@ -87,7 +87,7 @@ func TestE2EPeers(t *testing.T) {
 	// wrong codes are rejected; after 5 the code is used up
 	for i := 1; i <= maxPairAttempts; i++ {
 		out, err := run(g, "pair", addrA, "AAAA-BBBB-CCCC")
-		if err == nil || !strings.Contains(out, "wrong pairing code") {
+		if err == nil || !strings.Contains(out, "pairing code") {
 			t.Fatalf("wrong code %d accepted? %v\n%s", i, err, out)
 		}
 	}

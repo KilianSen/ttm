@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -97,6 +98,10 @@ func trustDir(dir string) error {
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		d, err := readClaudeJSON()
+		if err != nil && attempt < 4 && !errors.Is(err, os.ErrNotExist) {
+			time.Sleep(200 * time.Millisecond) // Windows: sharing violation while Claude writes it
+			continue
+		}
 		if err != nil {
 			return err
 		}

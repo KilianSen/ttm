@@ -596,6 +596,9 @@ func authPeer(r *http.Request) (*Config, *Peer, error) {
 
 var errNotPaired = errors.New("not paired with this computer")
 
+// errWrongPairCode is also the answer when no code is active (no oracle).
+const errWrongPairCode = "wrong or expired pairing code (run `ttm pair --accept` on that computer for a new one)"
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -733,15 +736,18 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 	if b, err := os.ReadFile(pairStatePath()); err == nil {
 		json.Unmarshal(b, &ps)
 	}
-	if ps.Code == "" || time.Now().After(ps.Expires) {
-		ns.unauth.fail(r)
-		writeJSON(w, 403, pairResp{Error: "this computer is not accepting pairing; run `ttm pair --accept` on it"})
-		return
-	}
 	var req pairReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || len(req.MAC) != sha256.Size {
 		ns.unauth.fail(r)
 		writeJSON(w, 400, pairResp{Error: "bad request"}) // malformed: the code stays valid
+		return
+	}
+	// Whether pairing is open is nobody's business but a code holder's: with no
+	// active code the answer is the same as for a wrong code.
+	if ps.Code == "" || time.Now().After(ps.Expires) {
+		ns.unauth.fail(r)
+		log.Printf("net: pairing attempt from %s while not accepting pairing", r.RemoteAddr)
+		writeJSON(w, 403, pairResp{Error: errWrongPairCode})
 		return
 	}
 	serverCl, serverML := ns.id.clPub(), ns.id.mlPub()
@@ -766,7 +772,7 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(ps)
 		writeFileAtomic(pairStatePath(), b, 0o600)
 		log.Printf("net: pairing attempt from %s with wrong code (%d/%d)", r.RemoteAddr, ps.Attempts, maxPairAttempts)
-		writeJSON(w, 403, pairResp{Error: "wrong pairing code"})
+		writeJSON(w, 403, pairResp{Error: errWrongPairCode})
 		return
 	}
 	// proof the client holds the ML-DSA key it sent, bound to this connection

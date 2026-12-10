@@ -385,6 +385,7 @@ func (d *daemon) reloadConfig() {
 // handleRequests: the CLI drops files like "<name>.restart" into the requests dir.
 func (d *daemon) handleRequests() (action string) {
 	ents, _ := os.ReadDir(requestDir())
+	var restart []string
 	for _, e := range ents {
 		os.Remove(filepath.Join(requestDir(), e.Name()))
 		switch e.Name() {
@@ -398,12 +399,22 @@ func (d *daemon) handleRequests() (action string) {
 			continue
 		}
 		name, ok := strings.CutSuffix(e.Name(), ".restart")
-		if !ok || name == "" {
-			continue
+		if !ok || name == "" || d.cfg == nil || d.cfg.host(name) == nil {
+			continue // unknown host: no phantom state entry
 		}
+		restart = append(restart, name)
+	}
+	// stop all requested hosts in parallel ("restart all" shouldn't take n×grace)
+	var rs []*runner
+	for _, name := range restart {
 		if r := d.runners[name]; r != nil {
 			log.Printf("[%s] restart requested", name)
-			d.stop(r)
+			rs = append(rs, r)
+		}
+	}
+	d.stopRunners(rs)
+	for _, name := range restart {
+		if d.runners[name] != nil {
 			delete(d.runners, name)
 			d.hs(name).Status, d.hs(name).PID = "stopped", 0
 		}

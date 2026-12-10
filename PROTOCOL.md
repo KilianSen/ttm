@@ -107,7 +107,7 @@ This order matters even though TLS is already encrypted. If someone could break 
    ```
    and the server signature verifies with `S_ml`. With a link or QR, also check `SHA-256(S_ml) == km`. If any check fails, the app is **not paired**. Only then does it store `{name, S_cl, S_ml, address}`.
 
-A wrong code gets `403 {"error": "wrong pairing code"}`. A request that isn't well-formed gets 400 and doesn't count as a guess.
+A wrong code gets `403` with an `error` message. So that nobody can probe whether a computer is currently pairing, the answer is exactly the same when no code is active. A request that isn't well-formed gets 400 and doesn't count as a guess.
 
 ## 7. Discovery (Bonjour/mDNS)
 

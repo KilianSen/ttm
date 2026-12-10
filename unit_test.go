@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -247,10 +248,15 @@ func TestHandleRequestsDottedName(t *testing.T) {
 	tempHome(t)
 	os.MkdirAll(requestDir(), 0o700)
 	os.WriteFile(filepath.Join(requestDir(), "my.app.restart"), nil, 0o600)
-	d := &daemon{runners: map[string]*runner{}, failures: map[string]int{"my.app": 3}, state: &State{Hosts: map[string]*HostState{}}}
+	os.WriteFile(filepath.Join(requestDir(), "ghost.restart"), nil, 0o600)
+	d := &daemon{runners: map[string]*runner{}, failures: map[string]int{"my.app": 3}, state: &State{Hosts: map[string]*HostState{}},
+		cfg: &Config{Hosts: []*Host{{Name: "my.app"}}}}
 	d.handleRequests()
 	if d.failures["my.app"] != 0 {
 		t.Fatal("restart request for a dotted host name was not applied")
+	}
+	if _, ok := d.state.Hosts["ghost"]; ok {
+		t.Fatal("restart of an unknown host must not create state for it")
 	}
 }
 
@@ -449,6 +455,15 @@ func TestSignToolRoundTrip(t *testing.T) {
 	if err := verifyReleaseWith(pub["ed25519"], pub["mldsa65"], msg, sig); err != nil {
 		t.Fatal(err)
 	}
+	pubFile := filepath.Join(dir, "release.pub")
+	os.WriteFile(pubFile, out, 0o644)
+	if o, err := exec.Command("go", "run", "./tools/sign", "verify", sums, pubFile).CombinedOutput(); err != nil {
+		t.Fatalf("verify rejected a good signature: %v %s", err, o)
+	}
+	os.WriteFile(sums, append(msg, "evil  ttm-linux-amd64\n"...), 0o644)
+	if exec.Command("go", "run", "./tools/sign", "verify", sums, pubFile).Run() == nil {
+		t.Fatal("verify accepted a modified file")
+	}
 }
 
 func TestFailLimiterPerIP(t *testing.T) {
@@ -579,5 +594,63 @@ func TestIdentityMigrationKeepsMLDSA(t *testing.T) {
 	os.WriteFile(identityPath(), []byte("garbage"), 0o600)
 	if _, err := loadIdentity(); err == nil {
 		t.Fatal("an unreadable identity must not be replaced silently")
+	}
+}
+
+func TestSignedSumsRefuseDowngrade(t *testing.T) {
+	line := "abc  " + assetName() + "\n"
+	sums := func(v string) []byte { return []byte("# version " + v + "\n" + line) }
+	if w, err := checkSignedSums("v0.9.2", sums("0.9.2"), "0.9.1", false); err != nil || w != "abc" {
+		t.Fatalf("a newer signed release must pass: %q %v", w, err)
+	}
+	cases := []struct {
+		tag, signed, running string
+		force                bool
+	}{
+		{"v0.9.0", "0.9.0", "0.9.1", false}, // older
+		{"v0.9.1", "0.9.1", "0.9.1", false}, // same
+		{"v1.0.0", "0.5.0", "0.9.1", false}, // old signed file re-published under a newer tag
+		{"v1.0.0", "0.5.0", "0.9.1", true},  // ... also with --force
+		{"", "", "0.9.1", true},             // no version at all
+		{"v", "", "0.9.1", true},
+	}
+	for _, c := range cases {
+		s := sums(c.signed)
+		if c.signed == "" {
+			s = []byte(line) // pre-0.6 file without a version line
+		}
+		if _, err := checkSignedSums(c.tag, s, c.running, c.force); err == nil {
+			t.Errorf("accepted %+v", c)
+		}
+	}
+	if _, err := checkSignedSums("v0.9.0", sums("0.9.0"), "0.9.1", true); err != nil {
+		t.Fatal("--force may reinstall an older, correctly signed release")
+	}
+}
+
+func TestPruneUnpairedClosesStreams(t *testing.T) {
+	ns := &netServer{hj: map[net.Conn]string{}}
+	a, b := net.Pipe()
+	defer b.Close()
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 97))
+	if !ns.trackHijack(a, key) {
+		t.Fatal("track")
+	}
+	ns.pruneUnpaired(&Config{Peers: []*Peer{{PubKey: key}}})
+	if len(ns.hj) != 1 {
+		t.Fatal("a paired stream must stay")
+	}
+	ns.pruneUnpaired(&Config{})
+	b.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := b.Read(make([]byte, 1)); err == nil || len(ns.hj) != 0 {
+		t.Fatal("an unpaired computer's stream must be closed")
+	}
+	for i := 0; i < maxAttachStreams; i++ {
+		c, _ := net.Pipe()
+		ns.trackHijack(c, key)
+	}
+	c, _ := net.Pipe()
+	if ns.trackHijack(c, key) {
+		t.Fatal("more than maxAttachStreams streams")
 	}
 }

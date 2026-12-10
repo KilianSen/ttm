@@ -295,17 +295,9 @@ func installRelease(rel *release, force bool) (string, error) {
 	if err := verifyRelease(sums.Bytes(), sig.Bytes()); err != nil {
 		return "", fmt.Errorf("release %s: %w; not installing it", rel.Tag, err)
 	}
-	// The signed SHA256SUMS names its version ("# version X"): an old, validly
-	// signed release can't be re-published under a newer tag to downgrade us.
-	want, signedVer := parseSums(sums.Bytes(), assetName())
-	if signedVer == "" || parseVersion(signedVer) == nil || signedVer != relVer {
-		return "", fmt.Errorf("release %s: signed version is %q, not %q; not installing it", rel.Tag, signedVer, relVer)
-	}
-	if !force && !newer(signedVer, version) {
-		return "", fmt.Errorf("release %s is not newer than %s; not installing it", signedVer, version)
-	}
-	if want == "" {
-		return "", fmt.Errorf("SHA256SUMS of %s lists no %s", rel.Tag, assetName())
+	want, err := checkSignedSums(rel.Tag, sums.Bytes(), version, force)
+	if err != nil {
+		return "", err
 	}
 
 	target := selfPath()
@@ -492,4 +484,23 @@ func binaryVersion(bin string) string {
 		return f[1]
 	}
 	return ""
+}
+
+// checkSignedSums applies the version rules to a SHA256SUMS whose signature
+// has already been verified, and returns this platform's checksum. The signed
+// file names its version ("# version X"): an old, validly signed release can't
+// be re-published under a newer tag to downgrade us.
+func checkSignedSums(tag string, sums []byte, running string, force bool) (string, error) {
+	relVer := strings.TrimPrefix(tag, "v")
+	want, signedVer := parseSums(sums, assetName())
+	if signedVer == "" || parseVersion(signedVer) == nil || signedVer != relVer {
+		return "", fmt.Errorf("release %s: signed version is %q, not %q; not installing it", tag, signedVer, relVer)
+	}
+	if !force && !newer(signedVer, running) {
+		return "", fmt.Errorf("release %s is not newer than %s; not installing it", signedVer, running)
+	}
+	if want == "" {
+		return "", fmt.Errorf("SHA256SUMS of %s lists no %s", tag, assetName())
+	}
+	return want, nil
 }
