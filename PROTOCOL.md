@@ -78,8 +78,16 @@ This order matters even though TLS is already encrypted. If someone could break 
 
 ## 6. Pairing
 
-1. **On the computer:** `ttm pair --accept` shows a code like `7KQ4-M2XD-9PRT`. It uses the base32 alphabet `A–Z2–7`, holds 60 bits, and is valid for 10 minutes and 5 wrong guesses.
-2. **The app connects** to that computer without pinning and records the server's P-384 key `S_cl` from its certificate.
+1. **On the computer:** `ttm pair --accept` shows a code like `7KQ4-M2XD-9PRT`. It uses the base32 alphabet `A–Z2–7`, holds 60 bits, and is valid for 10 minutes and 5 wrong guesses. On a terminal it also shows a **QR code** of the pairing link, and it always prints the link as text:
+   ```
+   ttm://pair?v=1&name=office-pc&code=7KQ4-M2XD-9PRT&addr=192.168.1.20:47821,10.0.0.5:47821&kc=<b64url>&km=<b64url>
+   ```
+   - The parameters are URL-encoded, and `addr` is a comma-separated list.
+   - `kc` is `SHA-256(S_cl)` and `km` is `SHA-256(S_ml)`, both as base64url without padding.
+   - Register the URL scheme `ttm` so that tapping the link (for example in the Claude app) opens your app.
+2. **The app connects** to one of the addresses in `addr`, or to one found via Bonjour, and reads the server's P-384 key `S_cl` from its certificate.
+   - **With a link or QR:** check that `SHA-256(S_cl) == kc` in the verify block, *before anything is sent*, and close the connection if it doesn't match.
+   - **Without one** (the code was typed in): accept the key and rely on the MAC check in step 5.
 3. The app computes:
    ```
    code' = uppercase(code) with "-" and spaces removed
@@ -97,7 +105,7 @@ This order matters even though TLS is already encrypted. If someone could break 
    ```
    mac_s == HMAC-SHA256(K, "server" ‖ lp(S_cl) ‖ lp(C_cl) ‖ lp(C_ml) ‖ lp(S_ml))
    ```
-   and the server signature verifies with `S_ml`. If either fails, the app is **not paired**. Only then does it store `{name, S_cl, S_ml, address}`.
+   and the server signature verifies with `S_ml`. With a link or QR, also check `SHA-256(S_ml) == km`. If any check fails, the app is **not paired**. Only then does it store `{name, S_cl, S_ml, address}`.
 
 A wrong code gets `403 {"error": "wrong pairing code"}`. A request that isn't well-formed gets 400 and doesn't count as a guess.
 

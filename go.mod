@@ -7,6 +7,7 @@ require (
 	github.com/libp2p/zeroconf/v2 v2.2.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
+	rsc.io/qr v0.2.0
 )
 
 require (

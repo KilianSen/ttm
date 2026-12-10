@@ -77,7 +77,7 @@ ttm @office-pc adopt --list   # on another computer
 Computers running TTM find each other on the local network via mDNS. Once paired, any of them can manage the others, including from the app: open **any** computer's `· TTM` control session and say *"start a session on the laptop in ~/code/shop"*. Claude runs `ttm @laptop add '~/code/shop' --trust`.
 
 ```sh
-ttm pair --accept                 # on computer A: shows a one-time code like 7KQ4-M2XD-9PRT
+ttm pair --accept                 # on computer A: one-time code + QR code for the iOS app
 ttm pair A 7KQ4-M2XD-9PRT         # on computer B (or `ttm pair 192.168.1.20 CODE`)
 ttm peers                         # paired + discovered computers, online status
 ttm @A ls   /   ttm @all ls       # run commands on one or all computers

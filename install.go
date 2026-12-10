@@ -315,7 +315,9 @@ Paired computers can be managed from here with ` + "`ttm @PC <command>`" + `, e.
 ` + "`ttm peers`" + ` lists them (and unpaired TTM computers on this network).
 Quote paths starting with ~ so they resolve on the TARGET computer.
 Pairing: ` + "`ttm pair --accept`" + ` on one computer shows a code; ` + "`ttm pair <pc> <code>`" + `
-on the other completes it. Only pair or unpair when the user asks. When the user
+on the other completes it. To pair the user's phone (TTM iOS app), run
+` + "`ttm pair --accept --no-qr`" + ` and give the user the ` + "`ttm://pair?...`" + ` link it prints:
+tapping it on the phone opens the app. Only pair or unpair when the user asks. When the user
 names another computer, use ` + "`@`" + `; otherwise commands act on this computer.
 
 Hosts appear in the app as ` + "`<computer>/<name>`" + `. After ` + "`ttm add`" + ` the new entry

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/mldsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -473,5 +474,32 @@ func TestAdoptParsing(t *testing.T) {
 	f := strings.Fields("claude rc --spawn=worktree --capacity 4")
 	if flagValue(f, "--spawn") != "worktree" || flagValue(f, "--capacity") != "4" || flagValue(f, "--x") != "" {
 		t.Fatal("flagValue")
+	}
+}
+
+func TestPairLink(t *testing.T) {
+	tempHome(t)
+	id, err := loadIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := pairLink(&Config{Prefix: "office-pc", Net: NetConfig{Port: 47821}}, id, "ABCD-EFGH-JKLM")
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "ttm" || u.Host != "pair" {
+		t.Fatalf("bad link %q", link)
+	}
+	q := u.Query()
+	kc, _ := base64.RawURLEncoding.DecodeString(q.Get("kc"))
+	km, _ := base64.RawURLEncoding.DecodeString(q.Get("km"))
+	wantC, wantM := sha256.Sum256(id.clPub()), sha256.Sum256(id.mlPub())
+	if q.Get("code") != "ABCD-EFGH-JKLM" || q.Get("name") != "office-pc" || !bytes.Equal(kc, wantC[:]) || !bytes.Equal(km, wantM[:]) {
+		t.Fatalf("link content wrong: %v", q)
+	}
+	qrText, err := renderQR(link)
+	if err != nil || strings.Count(qrText, "\n") < 20 {
+		t.Fatalf("QR not rendered: %v", err)
+	}
+	if !virtualIface("docker0") || !virtualIface("br-1234") || virtualIface("en0") || virtualIface("eth0") {
+		t.Fatal("virtualIface")
 	}
 }

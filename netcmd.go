@@ -16,6 +16,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"golang.org/x/term"
 )
 
 // ttm @NAME <command...>   /   ttm @all <command...>
@@ -143,10 +145,22 @@ func cmdPeers() error {
 // ttm pair PC|HOST[:PORT] CODE pair with a computer that is showing a code
 func cmdPair(args []string) error {
 	cfg := mustConfig()
-	if len(args) == 1 && args[0] == "--accept" {
+	if len(args) >= 1 && args[0] == "--accept" {
+		showQR := isTerminal(os.Stdout)
+		for _, a := range args[1:] {
+			switch a {
+			case "--qr":
+				showQR = true
+			case "--no-qr":
+				showQR = false
+			default:
+				return errors.New("usage: ttm pair --accept [--qr|--no-qr]")
+			}
+		}
 		if err := enableNet(cfg); err != nil {
 			return err
 		}
+		cfg = mustConfig()
 		code := newPairCode()
 		b, _ := json.Marshal(pairState{Code: code, Expires: time.Now().Add(pairTTL)})
 		if err := writeFileAtomic(pairStatePath(), b, 0o600); err != nil {
@@ -156,13 +170,25 @@ func cmdPair(args []string) error {
 		if err != nil {
 			return err
 		}
+		link := pairLink(cfg, id, code)
 		fmt.Printf("Pairing code for %s (single use, valid %d minutes):\n\n    %s\n\n", cfg.Prefix, int(pairTTL.Minutes()), code)
-		fmt.Printf("On the other computer run:  ttm pair %s %s\n", cfg.Prefix, code)
+		if showQR {
+			if q, err := renderQR(link); err == nil {
+				restore := enableVTOutput()
+				fmt.Print(q)
+				restore()
+				fmt.Println("Scan with the TTM app, or open this link on the phone:")
+			}
+		} else {
+			fmt.Println("Link for the TTM app (contains the code and this computer's key hashes):")
+		}
+		fmt.Printf("    %s\n\n", link)
+		fmt.Printf("On another computer run:  ttm pair %s %s\n", cfg.Prefix, code)
 		fmt.Printf("(this computer's id: %s)\n", id.fingerprint())
 		return nil
 	}
 	if len(args) != 2 {
-		return errors.New("usage: ttm pair --accept   |   ttm pair PC|HOST[:PORT] CODE")
+		return errors.New("usage: ttm pair --accept [--qr|--no-qr]   |   ttm pair PC|HOST[:PORT] CODE")
 	}
 	target, code := args[0], args[1]
 	if len(normCode(code)) != 12 {
@@ -341,3 +367,5 @@ func enableNet(cfg *Config) error {
 	fmt.Println("  ! the daemon is not listening yet; check `ttm logs daemon`")
 	return nil
 }
+
+func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
