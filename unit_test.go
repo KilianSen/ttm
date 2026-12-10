@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -162,6 +167,7 @@ func TestDaemonLockSingleton(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer l.Unlock()
 	if _, err := tryLock(daemonLockPath()); err != errLocked {
 		t.Fatalf("second lock: %v, want errLocked", err)
 	}
@@ -196,7 +202,10 @@ func TestCappedLogRotates(t *testing.T) {
 		}
 	}
 	l.Close()
-	cur, _ := os.Stat(p)
+	cur, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	old, err := os.Stat(p + ".1")
 	if err != nil || cur.Size() > maxLogBytes || old.Size() == 0 {
 		t.Fatalf("no rotation: cur=%v old=%v err=%v", cur.Size(), old, err)
@@ -209,6 +218,9 @@ func TestCappedLogConcurrentClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
+	var written atomic.Int64
+	rotated := make(chan struct{})
+	var once sync.Once
 	chunk := bytes.Repeat([]byte("x"), 64<<10)
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -216,11 +228,14 @@ func TestCappedLogConcurrentClose(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 30; j++ {
 				l.Write(chunk) // may fail once closed; must not race or panic
+				if written.Add(int64(len(chunk))) > maxLogBytes {
+					once.Do(func() { close(rotated) })
+				}
 			}
 		}()
 	}
 	closed := make(chan struct{})
-	go func() { l.Close(); close(closed) }()
+	go func() { <-rotated; l.Close(); close(closed) }() // close while rotations are under way
 	wg.Wait()
 	<-closed
 	if _, err := l.Write([]byte("late")); err == nil {
@@ -251,6 +266,7 @@ func TestTailAndStrip(t *testing.T) {
 }
 
 func TestClaudeJSONPreservesNumbersAndTrust(t *testing.T) {
+	tempHome(t) // the lock file lives in ttm's config dir
 	cd := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", cd)
 	orig := `{"userID":"u","big":12345678901234567890,"ms":1796850189777,"projects":{"/other":{"x":1}}}`
@@ -466,6 +482,8 @@ func TestAdoptParsing(t *testing.T) {
 		"claude --continue":                              false,
 		"claude mcp serve rc":                            false,
 		"vim rc":                                         false,
+		"claude --model opus rc":                         true,
+		"claude --model opus mcp serve rc":               false,
 	} {
 		if isServerArgs(args) != ok {
 			t.Errorf("isServerArgs(%q) != %v", args, ok)
@@ -501,5 +519,65 @@ func TestPairLink(t *testing.T) {
 	}
 	if !virtualIface("docker0") || !virtualIface("br-1234") || virtualIface("en0") || virtualIface("eth0") {
 		t.Fatal("virtualIface")
+	}
+}
+
+func TestLimiterIPv6BucketsAndFullTable(t *testing.T) {
+	r := func(addr string) *http.Request { return &http.Request{RemoteAddr: addr} }
+	if remoteIP(r("[2001:db8:1:2::1]:5")) != remoteIP(r("[2001:db8:1:2:ffff::9]:5")) {
+		t.Fatal("addresses in one /64 must share a bucket")
+	}
+	if remoteIP(r("10.0.0.1:5")) != "10.0.0.1" {
+		t.Fatal("ipv4 bucket")
+	}
+	var l failLimiter
+	for i := 0; i < 20; i++ {
+		l.fail(r("10.9.9.9:1"))
+	}
+	for i := 0; i < limiterMaxSources+10; i++ {
+		l.fail(r(fmt.Sprintf("[2001:db8:%x::1]:1", i)))
+	}
+	if l.allow("10.9.9.9") {
+		t.Fatal("a full table must not forget a blocked source")
+	}
+	if l.allow("192.0.2.77") {
+		t.Fatal("a full table refuses new sources")
+	}
+}
+
+func TestParseVersionRejectsEmptyIdentifiers(t *testing.T) {
+	for _, v := range []string{"1.2.3-rc..1", "1.2.3-", "+1.2.3", "1.+2.3", ""} {
+		if parseVersion(v) != nil {
+			t.Errorf("parseVersion(%q) accepted", v)
+		}
+	}
+}
+
+func TestIdentityMigrationKeepsMLDSA(t *testing.T) {
+	tempHome(t)
+	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKCS8PrivateKey(edPriv)
+	seed := make([]byte, mldsa.PrivateKeySize)
+	rand.Read(seed)
+	old := append(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: mlSeedBlock, Bytes: seed})...)
+	os.MkdirAll(configDir(), 0o700)
+	if err := os.WriteFile(identityPath(), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := loadIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.cl.Curve != elliptic.P384() || len(id.clPub()) != 97 || !bytes.Equal(id.ml.Bytes(), seed) {
+		t.Fatal("migration must create a P-384 key and keep the ML-DSA seed")
+	}
+	again, err := loadIdentity()
+	if err != nil || !bytes.Equal(again.clPub(), id.clPub()) {
+		t.Fatal("the new identity must be stable")
+	}
+	os.WriteFile(identityPath(), []byte("garbage"), 0o600)
+	if _, err := loadIdentity(); err == nil {
+		t.Fatal("an unreadable identity must not be replaced silently")
 	}
 }

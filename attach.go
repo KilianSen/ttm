@@ -81,6 +81,7 @@ type ptyTap struct {
 	resizeM sync.Mutex // serializes pty resizes
 	clients map[chan []byte]bool
 	closed  bool          // the session's output ended; new clients get an immediate exit
+	pClosed bool          // the pty itself is closed (guarded by resizeM)
 	done    chan struct{} // closed when the reader goroutine has finished
 	cols    int
 	rows    int
@@ -120,17 +121,19 @@ func newTap(p pty.Pty, logw io.Writer) *ptyTap {
 	return t
 }
 
-// close marks the session ended and closes its pty, never in the middle of a
-// resize or write.
-func (t *ptyTap) close() {
+// Close marks the session ended and closes its pty exactly once, never in the
+// middle of a resize or write. Safe to call from several goroutines.
+func (t *ptyTap) Close() error {
 	t.resizeM.Lock()
 	defer t.resizeM.Unlock()
 	t.mu.Lock()
 	t.closed = true
 	t.mu.Unlock()
-	if t.p != nil {
-		t.p.Close()
+	if t.p == nil || t.pClosed {
+		return nil
 	}
+	t.pClosed = true
+	return t.p.Close()
 }
 
 func (t *ptyTap) isClosed() bool {
@@ -351,9 +354,15 @@ func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 	if !ns.trackHijack(conn, p.PubKey) {
-		return // server closing or too many streams
+		fmt.Fprintf(brw, "HTTP/1.1 503 Service Unavailable\r\n%s: %s\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"too many attached sessions on this computer, try again later\"}\n", sigHeader, sig)
+		brw.Flush()
+		return
 	}
 	defer ns.untrackHijack(conn)
+	// unpaired between authPeer and trackHijack? (pruneUnpaired may have run in between)
+	if !ns.isPairedConn(r) {
+		return
+	}
 	conn.SetDeadline(time.Time{})
 	fmt.Fprintf(brw, "HTTP/1.1 200 OK\r\n%s: %s\r\nContent-Type: application/x-ttm-stream\r\n\r\n", sigHeader, sig)
 	brw.Flush()

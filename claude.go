@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -199,13 +200,41 @@ func transcriptTitle(path string) string {
 		return ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	// The head gives the first user message (and early titles); titles are
+	// appended as the session goes on, so the last few MiB give the latest one.
+	first, title, complete := scanTranscript(f, 5000, true)
+	if st, err := f.Stat(); err == nil && !complete {
+		const tail = 4 << 20
+		if _, err := f.Seek(max(0, st.Size()-tail), io.SeekStart); err == nil {
+			if _, t, _ := scanTranscript(f, -1, false); t != "" {
+				title = t
+			}
+		}
+	}
+	if title != "" {
+		return oneLine(title)
+	}
+	return oneLine(first)
+}
+
+var titleKeys = map[string]string{"custom-title": "customTitle", "ai-title": "aiTitle", "summary": "summary"}
+
+// scanTranscript reads up to maxLines lines (-1: all) and returns the first
+// user message (if wantFirst) and the last title. A partial first line (after
+// a seek) simply fails to parse.
+func scanTranscript(r io.Reader, maxLines int, wantFirst bool) (first, title string, complete bool) {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
-	first, title := "", ""
-	for i := 0; sc.Scan() && i < 5000; i++ {
+	for i := 0; ; i++ {
+		if maxLines >= 0 && i >= maxLines {
+			return first, title, false
+		}
+		if !sc.Scan() {
+			return first, title, sc.Err() == nil
+		}
 		line := sc.Bytes()
-		isTitle := bytes.Contains(line, []byte(`"custom-title"`)) || bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"type":"summary"`))
-		isUser := first == "" && bytes.Contains(line, []byte(`"type":"user"`))
+		isTitle := bytes.Contains(line, []byte(`"custom-title"`)) || bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"summary"`))
+		isUser := wantFirst && first == "" && bytes.Contains(line, []byte(`"user"`))
 		if !isTitle && !isUser {
 			continue // cheap pre-filter: most lines are neither
 		}
@@ -213,14 +242,13 @@ func transcriptTitle(path string) string {
 		if json.Unmarshal(line, &m) != nil {
 			continue
 		}
-		if isTitle {
-			for _, k := range []string{"customTitle", "aiTitle", "summary"} {
-				if v, ok := m[k].(string); ok && v != "" {
-					title = v // keep going: later titles replace earlier ones
-				}
+		typ, _ := m["type"].(string)
+		if k, ok := titleKeys[typ]; ok {
+			if v, ok := m[k].(string); ok && v != "" {
+				title = v // keep going: later titles replace earlier ones
 			}
 		}
-		if isUser && m["type"] == "user" {
+		if isUser && typ == "user" {
 			if msg, ok := m["message"].(map[string]any); ok {
 				switch c := msg["content"].(type) {
 				case string:
@@ -236,10 +264,6 @@ func transcriptTitle(path string) string {
 			}
 		}
 	}
-	if title != "" {
-		return oneLine(title)
-	}
-	return oneLine(first)
 }
 
 func oneLine(s string) string {

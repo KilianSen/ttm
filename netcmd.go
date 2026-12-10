@@ -237,16 +237,24 @@ func cmdPair(args []string) error {
 		if r.Error != "" {
 			return errors.New(r.Error)
 		}
+		if res.status != 200 {
+			lastErr = fmt.Errorf("%s: HTTP %d", a, res.status)
+			continue
+		}
+		// An impostor at one address must not stop us from trying the others.
 		serverCl := res.serverCl
 		if !hmac.Equal(r.MAC, pairMAC(code, "server", serverCl, myCl, myML, r.MLDSAKey)) {
-			return errors.New("the other side did not prove it knows the code: NOT paired (possible impostor on the network)")
+			lastErr = fmt.Errorf("%s did not prove it knows the code (possible impostor on the network)", a)
+			continue
 		}
 		serverML, err := mldsa.NewPublicKey(mldsa.MLDSA65(), r.MLDSAKey)
 		if err != nil {
-			return fmt.Errorf("bad ML-DSA key from peer: %w", err)
+			lastErr = fmt.Errorf("%s: bad ML-DSA key: %w", a, err)
+			continue
 		}
 		if err := verifyConn(serverML, "server", res.cs, res.sig); err != nil {
-			return fmt.Errorf("NOT paired: %w", err)
+			lastErr = fmt.Errorf("%s: %w", a, err)
+			continue
 		}
 		var name string
 		if _, err := updateConfig(func(c *Config) error {
@@ -258,7 +266,7 @@ func cmdPair(args []string) error {
 		fmt.Printf("✓ paired with %s (id %s), key exchange %v\n  try: ttm @%s ls\n", name, fingerprint(serverCl, r.MLDSAKey), res.cs.CurveID, name)
 		return nil
 	}
-	return fmt.Errorf("could not reach %s: %v", target, lastErr)
+	return fmt.Errorf("NOT paired with %s: %v", target, lastErr)
 }
 
 func cmdUnpair(args []string) error {

@@ -85,8 +85,10 @@ func runDaemon() error {
 	// Singleton: an OS lock held for the daemon's lifetime (released by the OS on
 	// crash, so no stale-pidfile or recycled-pid problems).
 	lock, err := waitLock(daemonLockPath(), 3*time.Second) // a CLI may be probing it for a moment
-	if err != nil {
+	if errors.Is(err, errLocked) {
 		return fmt.Errorf("daemon already running (pid %d)", daemonPIDFile())
+	} else if err != nil {
+		return fmt.Errorf("daemon lock: %w", err)
 	}
 	d := &daemon{runners: map[string]*runner{}, failures: map[string]int{}, state: loadState(), self: selfPath(), lock: lock}
 	defer d.lock.Unlock()
@@ -483,14 +485,14 @@ func (d *daemon) start(c *Config, h *Host) (*runner, error) {
 			logw.Close()
 			return nil, err
 		}
-		r.pid, r.closer = cmd.Process.Pid, p
-		tap := newTap(p, logw) // drains output to the log and to attached clients
+		tap := newTap(p, logw)                 // drains output to the log and to attached clients
+		r.pid, r.closer = cmd.Process.Pid, tap // closing goes through the tap's lock
 		taps.Store(h.Name, tap)
 		go func() {
 			err := cmd.Wait()
 			r.exitMsg = exitString(err)
 			taps.CompareAndDelete(h.Name, tap)
-			tap.close()
+			tap.Close()
 			select { // let the tap finish draining before the log closes
 			case <-tap.done:
 			case <-time.After(5 * time.Second):
@@ -539,7 +541,7 @@ func (d *daemon) stop(r *runner) {
 	}
 	select {
 	case <-r.done:
-	case <-time.After(5 * time.Second): // killed already; only pipes/pty may linger
+	case <-time.After(7 * time.Second): // killed already (and past WaitDelay); only pipes/pty may linger
 		if r.closer != nil {
 			r.closer.Close()
 		}

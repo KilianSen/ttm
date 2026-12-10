@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,13 +123,25 @@ func isServerArgs(args string) bool {
 			continue
 		}
 		if sawClaude && (a == "remote-control" || a == "rc") {
-			return true
+			return true // also after global flags with values: claude --model x rc
 		}
-		if sawClaude && !strings.HasPrefix(a, "-") && !strings.HasSuffix(a, ".js") && !strings.HasSuffix(a, ".mjs") {
-			return false // some other subcommand
+		if sawClaude && claudeSubcommands[a] {
+			return false // some other subcommand (claude mcp serve rc)
 		}
 	}
 	return false
+}
+
+var claudeSubcommands = map[string]bool{"mcp": true, "config": true, "doctor": true, "update": true,
+	"install": true, "plugin": true, "plugins": true, "auth": true, "agents": true, "setup-token": true, "migrate-installer": true}
+
+// samePath compares folders the way the OS does (case-insensitive on Windows).
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // flagValue reads --name value or --name=value from a command line.
@@ -269,13 +282,23 @@ func cmdAdopt(args []string) error {
 		}
 	}
 	n = sanitizeName(n)
-	if cfg.host(n) != nil {
-		return fmt.Errorf("a host named %q already exists (use --name)", n)
+	if reservedName(n) {
+		return fmt.Errorf("%q is a reserved name; use --name", n)
+	}
+	for _, x := range cfg.Hosts {
+		if x.Name == n || (runtime.GOOS == "windows" && strings.EqualFold(x.Name, n)) {
+			return fmt.Errorf("a host named %q already exists (use --name)", x.Name)
+		}
 	}
 	if d, err := absDir(a.Dir); err == nil {
 		a.Dir = d // same spelling as hosts added with `ttm add`
 	} else {
 		return fmt.Errorf("pid %d runs in %s, which is not accessible: %v", pid, a.Dir, err)
+	}
+	for _, x := range cfg.Hosts {
+		if a.Kind == "server" && x.Mode == "server" && samePath(x.Dir, a.Dir) {
+			return fmt.Errorf("%s is already hosted by TTM as %q; stop pid %d instead of adopting it", a.Dir, x.Name, pid)
+		}
 	}
 	if a.Kind == "terminal" {
 		if a.Session == "" {
@@ -302,14 +325,6 @@ func cmdAdopt(args []string) error {
 		}
 	}
 
-	if reservedName(n) {
-		return fmt.Errorf("%q is a reserved name; use --name", n)
-	}
-	for _, x := range cfg.Hosts {
-		if a.Kind == "server" && x.Dir == a.Dir && x.Mode == "server" {
-			return fmt.Errorf("%s is already hosted by TTM as %q; stop pid %d instead of adopting it", a.Dir, x.Name, pid)
-		}
-	}
 	// the user may have taken a while to confirm: make sure it's still the same process
 	if !procAlive(pid) || !procLooksLikeClaude(pid) {
 		return fmt.Errorf("pid %d is no longer the Claude process that was listed; nothing done", pid)
@@ -327,6 +342,9 @@ func cmdAdopt(args []string) error {
 		h.Capacity, _ = strconv.Atoi(flagValue(f, "--capacity"))
 		fmt.Printf("… stopping server pid %d gracefully (its sessions are preserved)\n", pid)
 		procStop(pid, stopGrace)
+	}
+	for i := 0; i < 20 && procAlive(pid); i++ {
+		time.Sleep(100 * time.Millisecond) // a force-killed process can take a moment to go
 	}
 	if procAlive(pid) {
 		return fmt.Errorf("pid %d did not exit; nothing adopted", pid)

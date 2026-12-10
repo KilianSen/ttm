@@ -48,6 +48,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/zeroconf/v2"
@@ -103,6 +104,9 @@ func (c *Config) port() int {
 }
 
 func (c *Config) peerByKey(clPub []byte) *Peer {
+	if len(clPub) == 0 {
+		return nil
+	}
 	k := base64.StdEncoding.EncodeToString(clPub)
 	for _, p := range c.Peers {
 		if p.PubKey == k {
@@ -175,12 +179,14 @@ func loadIdentity() (*identity, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	blocks := 0
 	for rest := b; ; {
 		var blk *pem.Block
 		blk, rest = pem.Decode(rest)
 		if blk == nil {
 			break
 		}
+		blocks++
 		switch blk.Type {
 		case "PRIVATE KEY":
 			k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
@@ -199,6 +205,10 @@ func loadIdentity() (*identity, error) {
 	}
 	if id.cl != nil && id.ml != nil {
 		return id, nil
+	}
+	if blocks == 0 && len(bytes.TrimSpace(b)) > 0 {
+		// never silently replace an identity we can't read: paired computers would lose us
+		return nil, fmt.Errorf("%s is unreadable; move it away to create a new identity (then re-pair)", identityPath())
 	}
 	// create whatever is missing
 	if id.cl == nil {
@@ -354,6 +364,26 @@ type netServer struct {
 	hjMu     sync.Mutex
 	hj       map[net.Conn]string // hijacked attach streams -> peer key
 	hjClosed bool
+	paired   atomic.Pointer[map[string]bool] // P-384 keys (base64) of paired computers
+}
+
+// setPaired caches the paired computers' keys, so the rate limiter can exempt
+// them without reading config.json on every request during a flood.
+func (ns *netServer) setPaired(cfg *Config) {
+	m := map[string]bool{}
+	for _, p := range cfg.Peers {
+		m[p.PubKey] = true
+	}
+	ns.paired.Store(&m)
+}
+
+func (ns *netServer) isPairedConn(r *http.Request) bool {
+	m := ns.paired.Load()
+	if m == nil || r.TLS == nil {
+		return false
+	}
+	k := peerClassical(*r.TLS)
+	return k != nil && (*m)[base64.StdEncoding.EncodeToString(k)]
 }
 
 const maxAttachStreams = 16
@@ -378,6 +408,7 @@ func (ns *netServer) untrackHijack(c net.Conn) {
 
 // pruneUnpaired ends attach streams of computers that are no longer paired.
 func (ns *netServer) pruneUnpaired(cfg *Config) {
+	ns.setPaired(cfg)
 	ns.hjMu.Lock()
 	defer ns.hjMu.Unlock()
 	for c, key := range ns.hj {
@@ -412,6 +443,7 @@ func startNet(cfg *Config) (*netServer, error) {
 		return nil, err
 	}
 	ns := &netServer{port: cfg.port(), id: id, execs: make(chan struct{}, 4), hj: map[net.Conn]string{}}
+	ns.setPaired(cfg)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/exec", ns.pq(ns.handleExec))
 	mux.HandleFunc("/v1/pair", ns.pq(ns.handlePair))
@@ -425,7 +457,9 @@ func startNet(cfg *Config) (*netServer, error) {
 	ns.srv = &http.Server{Handler: mux, TLSConfig: serverTLS(cert),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
-		ErrorLog: log.New(io.Discard, "", 0)} // TLS handshake noise from scanners
+		ErrorLog: log.New(io.Discard, "", 0), // TLS handshake noise from scanners
+		// HTTP/1.1 only (PROTOCOL.md): /v1/attach hijacks the connection, which h2 can't.
+		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
 	go func() {
 		if err := ns.srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("net: %v", err)
@@ -469,7 +503,7 @@ func (ns *netServer) pq(h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "POST only", 405)
 			return
 		}
-		if !ns.unauth.allow(remoteIP(r)) && !isPairedConn(r) {
+		if !ns.unauth.allow(remoteIP(r)) && !ns.isPairedConn(r) {
 			http.Error(w, "too many failed requests, try again shortly", 429)
 			return
 		}
@@ -498,19 +532,34 @@ type failLimiter struct {
 	n     map[string]int
 }
 
+const limiterMaxSources = 4096
+
+// remoteIP is the rate-limit bucket of a request: the IPv4 address, or the /64
+// of an IPv6 address (one host can use a whole /64).
 func remoteIP(r *http.Request) string {
 	h, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		h = r.RemoteAddr
 	}
-	return h
+	ip := net.ParseIP(h)
+	if ip == nil || ip.To4() != nil {
+		return h
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+func (l *failLimiter) reset() {
+	if l.n == nil || time.Since(l.start) > 10*time.Second {
+		l.start, l.n = time.Now(), map[string]int{}
+	}
 }
 
 func (l *failLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Since(l.start) > 10*time.Second || l.n == nil || len(l.n) > 4096 {
-		l.start, l.n = time.Now(), map[string]int{}
+	l.reset()
+	if _, known := l.n[ip]; !known && len(l.n) >= limiterMaxSources {
+		return false // table full: refuse new sources until the window ends, never forget the blocked ones
 	}
 	return l.n[ip] < 20
 }
@@ -518,10 +567,11 @@ func (l *failLimiter) allow(ip string) bool {
 func (l *failLimiter) fail(r *http.Request) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.n == nil {
-		l.start, l.n = time.Now(), map[string]int{}
+	l.reset()
+	ip := remoteIP(r)
+	if _, known := l.n[ip]; known || len(l.n) < limiterMaxSources {
+		l.n[ip]++
 	}
-	l.n[remoteIP(r)]++
 }
 
 // authPeer: classical (pinned P-384 TLS key) AND post-quantum (ML-DSA signature).
@@ -545,11 +595,6 @@ func authPeer(r *http.Request) (*Config, *Peer, error) {
 }
 
 var errNotPaired = errors.New("not paired with this computer")
-
-func isPairedConn(r *http.Request) bool {
-	cfg, err := loadConfig()
-	return err == nil && r.TLS != nil && cfg.peerByKey(peerClassical(*r.TLS)) != nil
-}
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -724,12 +769,13 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 403, pairResp{Error: "wrong pairing code"})
 		return
 	}
-	os.Remove(pairStatePath()) // used
 	// proof the client holds the ML-DSA key it sent, bound to this connection
 	if err := verifyConn(clientML, "client", *r.TLS, r.Header.Get(sigHeader)); err != nil {
+		ns.unauth.fail(r)
 		writeJSON(w, 403, pairResp{Error: err.Error()})
 		return
 	}
+	os.Remove(pairStatePath()) // used, only once the whole proof checked out
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	var addr string // empty for client-only peers such as the iOS app (port 0)
 	if req.Port > 0 && req.Port <= 65535 {
@@ -745,6 +791,7 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, pairResp{Error: "internal error"})
 		return
 	}
+	ns.setPaired(cfg) // exempt from the rate limiter right away
 	log.Printf("net: paired with %s (%s)", name, fingerprint(clientCl, req.MLDSAKey))
 	if !ns.sign(w, r) {
 		return
@@ -820,7 +867,7 @@ func (pc peerCall) authRoundTrip(conn *tls.Conn, br *bufio.Reader, cs tls.Connec
 	switch {
 	case resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "":
 		return errNotPairedThere
-	case resp.StatusCode == 429:
+	case resp.StatusCode == 429 && resp.Header.Get(sigHeader) == "":
 		return errors.New("the other computer is rate limiting requests from this address; try again shortly")
 	case resp.StatusCode == 404:
 		return errors.New("the other computer runs an older TTM (before v0.8): update it, then re-pair")
@@ -829,6 +876,9 @@ func (pc peerCall) authRoundTrip(conn *tls.Conn, br *bufio.Reader, cs tls.Connec
 	}
 	if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {
 		return fmt.Errorf("server failed post-quantum authentication: %w", err)
+	}
+	if resp.Close {
+		return errors.New("the other computer closed the connection after authentication")
 	}
 	return nil
 }
@@ -914,7 +964,7 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 		if resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "" {
 			return fail(errNotPairedThere)
 		}
-		if resp.StatusCode == 429 {
+		if resp.StatusCode == 429 && resp.Header.Get(sigHeader) == "" { // signed 429 = busy, verified below
 			return fail(errors.New("the other computer is rate limiting requests from this address; try again shortly"))
 		}
 		if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {

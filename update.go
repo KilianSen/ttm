@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -152,13 +153,18 @@ func parseVersion(v string) *ver {
 	var out ver
 	for i, p := range parts {
 		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 || (len(p) > 1 && p[0] == '0') {
+		if err != nil || n < 0 || p[0] < '0' || p[0] > '9' || (len(p) > 1 && p[0] == '0') {
 			return nil
 		}
 		out.core[i] = n
 	}
 	if hasPre {
 		out.pre = strings.Split(pre, ".")
+		for _, id := range out.pre {
+			if id == "" {
+				return nil // "1.2.3-rc..1"
+			}
+		}
 	}
 	return &out
 }
@@ -263,6 +269,15 @@ func installRelease(rel *release, force bool) (string, error) {
 	}
 	defer l.Unlock()
 	relVer := strings.TrimPrefix(rel.Tag, "v")
+	if parseVersion(relVer) == nil {
+		return "", fmt.Errorf("release tag %q is not a version; not installing it", rel.Tag)
+	}
+	// Another updater (CLI vs daemon) may have installed it while we waited for the lock.
+	if !force {
+		if v := binaryVersion(selfPath()); v != "" && !newer(relVer, v) {
+			return "", nil
+		}
+	}
 	binURL, sumURL, sigURL := rel.asset(assetName()), rel.asset("SHA256SUMS"), rel.asset("SHA256SUMS.sig")
 	if binURL == "" || sumURL == "" {
 		return "", fmt.Errorf("release %s has no %s or SHA256SUMS", rel.Tag, assetName())
@@ -283,7 +298,7 @@ func installRelease(rel *release, force bool) (string, error) {
 	// The signed SHA256SUMS names its version ("# version X"): an old, validly
 	// signed release can't be re-published under a newer tag to downgrade us.
 	want, signedVer := parseSums(sums.Bytes(), assetName())
-	if signedVer != relVer {
+	if signedVer == "" || parseVersion(signedVer) == nil || signedVer != relVer {
 		return "", fmt.Errorf("release %s: signed version is %q, not %q; not installing it", rel.Tag, signedVer, relVer)
 	}
 	if !force && !newer(signedVer, version) {
@@ -322,9 +337,8 @@ func installRelease(rel *release, force bool) (string, error) {
 		return "", err
 	}
 	// the new binary must run here and say it is the signed version
-	out, err := quiet(exec.Command(tmp, "version")).Output()
-	if f := strings.Fields(string(out)); err != nil || len(f) < 2 || f[0] != "ttm" || f[1] != relVer {
-		return "", fmt.Errorf("downloaded binary does not run or reports the wrong version (%q, %v)", strings.TrimSpace(string(out)), err)
+	if v := binaryVersion(tmp); v != relVer {
+		return "", fmt.Errorf("downloaded binary does not run or reports the wrong version (%q, want %s)", v, relVer)
 	}
 	if err := replaceBinary(tmp, target); err != nil {
 		return "", err
@@ -463,4 +477,19 @@ func cmdAutoUpdate(args []string) error {
 	}
 	fmt.Println("✓ auto-update", args[0])
 	return nil
+}
+
+// binaryVersion runs "BIN version" (bounded in time) and returns the version it
+// reports, or "" if it doesn't run or answer like ttm.
+func binaryVersion(bin string) string {
+	if bin == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := quiet(exec.CommandContext(ctx, bin, "version")).Output()
+	if f := strings.Fields(string(out)); err == nil && len(f) >= 2 && f[0] == "ttm" {
+		return f[1]
+	}
+	return ""
 }

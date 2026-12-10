@@ -47,7 +47,7 @@ func procLooksLikeClaude(pid int) bool {
 // process, so sessions it spawned aren't taken down with it); force the process
 // tree only if it is still alive after the grace period.
 func procStop(pid int, grace time.Duration) {
-	if pid <= 0 {
+	if pid <= 0 || !procAlive(pid) {
 		return
 	}
 	if quiet(exec.Command("taskkill", "/PID", strconv.Itoa(pid))).Run() != nil {

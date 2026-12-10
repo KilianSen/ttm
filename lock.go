@@ -61,8 +61,11 @@ func configLockPath() string { return filepath.Join(configDir(), ".config.lock")
 // reads, changes and saves config.json. Returns the unlock func.
 func lockConfigCmd() func() {
 	l, err := waitLock(configLockPath(), 15*time.Second)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "ttm: config is busy (another ttm is changing it):", err)
+	if errors.Is(err, errLocked) {
+		fmt.Fprintln(os.Stderr, "ttm: config is busy (another ttm is changing it)")
+		os.Exit(1)
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, "ttm: config lock:", err)
 		os.Exit(1)
 	}
 	return l.Unlock
