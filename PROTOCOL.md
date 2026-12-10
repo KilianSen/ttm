@@ -62,13 +62,23 @@ This order matters even though TLS is already encrypted. If someone could break 
 
 ## 5. Endpoints
 
-- **`/v1/hello`** `{}` → `{"name": "office-pc", "version": "0.8.0"}`
+- **`/v1/hello`** `{}` → `{"name": "office-pc", "version": "0.9.4", "protocol": 2}`. `protocol` is this document's version; it's missing before TTM 0.9.4.
 - **`/v1/exec`** `{"args": ["ls"]}` → `{"output": "...", "code": 0, "error": ""}`
   - Allowed commands: `ls`, `add`, `rm`, `start`, `stop`, `restart`, `logs` (not `-f`), `trust`, `sessions`, `resume`, `adopt`, `doctor`, `update`, `autoupdate`, `version`.
   - Output is capped at 1 MiB, and a server runs at most 4 commands at once (429 when busy).
+  - A command that runs longer than 3 minutes is stopped: `code` is 124 and `error` says it timed out.
   - `ls --json` gives machine-readable status.
 - **`/v1/attach`** `{"name": "api", "interactive": true, "cols": 100, "rows": 30}`
-  - It returns `200` with the signature header, then the connection becomes a **framed byte stream** in both directions.
+  - On success the server writes exactly this response head and nothing else HTTP-shaped afterwards:
+    ```
+    HTTP/1.1 200 OK\r\n
+    X-Ttm-Mldsa-Sig: <signature>\r\n
+    Content-Type: application/x-ttm-stream\r\n
+    \r\n
+    ```
+    There's no `101 Upgrade`, no `Content-Length` and no chunking. Verify the signature, then treat every following byte in both directions as **frames** until either side closes the connection. Don't send further HTTP requests on it.
+  - A non-200 answer (404 unknown host, 503 full) is an ordinary HTTP response with a JSON body, and the connection is then closed.
+  - Limits: 16 streams per computer, at most 4 of them from the same peer. A viewer that doesn't read for 30 seconds is disconnected.
   - Each frame is `type (1 byte) ‖ length (uint32, big-endian) ‖ payload`. Payloads are at most 1 MiB.
 
     | Type | Client → server | Server → client |
@@ -77,6 +87,7 @@ This order matters even though TLS is already encrypted. If someone could break 
     | `'r'` (0x72) | Resize: `cols uint16 BE ‖ rows uint16 BE` | (not sent) |
     | `'x'` (0x78) | Detach | Session ended. The payload is the reason. |
 
+  - Ignore frame types you don't know. `'r'` from a view-only client is ignored, and so is an empty `'d'` frame.
   - Only terminal and pinned hosts can be attached to. Asking for a server host returns 404 with an explanation.
 
 ## 6. Pairing

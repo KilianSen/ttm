@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/hmac"
 	"crypto/mldsa"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -38,19 +40,28 @@ func cmdRemote(target string, args []string) error {
 	found := discover(1500 * time.Millisecond)
 	if target == "all" {
 		fmt.Printf("== %s (this computer)\n", cfg.Prefix)
-		out, _ := runSelf(args)
+		out, code := runSelf(args)
 		fmt.Print(out)
+		failed := 0
+		if code != 0 {
+			failed++
+		}
 		for _, p := range cfg.Peers {
 			fmt.Printf("\n== %s\n", p.Name)
 			out, code, err := remoteExec(cfg, p, found, args)
 			if err != nil {
-				fmt.Println("  !", err)
+				fmt.Fprintln(os.Stderr, "  !", err)
+				failed++
 				continue
 			}
 			fmt.Print(out)
 			if code != 0 {
 				fmt.Printf("  (exit %d)\n", code)
+				failed++
 			}
+		}
+		if failed > 0 {
+			return fmt.Errorf("%d of %d computers failed", failed, len(cfg.Peers)+1)
 		}
 		return nil
 	}
@@ -100,32 +111,18 @@ func cmdPeers() error {
 	found := discover(2 * time.Second)
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "PEER\tSTATUS\tVERSION\tADDRESS\tKEY EXCHANGE\tID")
-	for _, p := range cfg.Peers {
-		ed, _ := base64.StdEncoding.DecodeString(p.PubKey)
-		ml, _ := base64.StdEncoding.DecodeString(p.MLDSAKey)
-		status, ver, addr, kex := "unreachable", "", "", ""
-		if _, _, err := p.keys(); err != nil {
-			status = "re-pair needed"
-		} else if len(p.Addrs) == 0 && peerAddrs(p, found) == nil {
-			status = "client only (app)"
-		} else if res, a, err := callPeer(cfg, p, found, "/v1/hello", struct{}{}, 4*time.Second); err == nil {
-			var h helloResp
-			json.Unmarshal(res.body, &h)
-			addr, kex = a, res.cs.CurveID.String()
-			if res.status == 200 {
-				status, ver = "online", h.Version
-			} else {
-				status = fmt.Sprintf("error (HTTP %d)", res.status)
-			}
-		} else if errors.Is(err, errNotPairedThere) || strings.Contains(err.Error(), errNotPairedThere.Error()) {
-			status = "unpaired on their side"
-		} else if strings.Contains(err.Error(), "post-quantum") || strings.Contains(err.Error(), "mismatch") {
-			status = "AUTH FAILED: " + err.Error()
-		}
-		if addr == "" && len(p.Addrs) > 0 {
-			addr = p.Addrs[0]
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, status, ver, addr, kex, fingerprint(ed, ml))
+	rows := make([]string, len(cfg.Peers))
+	var wg sync.WaitGroup
+	for i, p := range cfg.Peers {
+		wg.Add(1)
+		go func() { // probe all peers at once: one slow computer doesn't stall the table
+			defer wg.Done()
+			rows[i] = peerRow(cfg, p, found)
+		}()
+	}
+	wg.Wait()
+	for _, r := range rows {
+		fmt.Fprint(tw, r)
 	}
 	for _, d := range found {
 		ed, _ := base64.StdEncoding.DecodeString(d.PubKey)
@@ -163,7 +160,13 @@ func cmdPair(args []string) error {
 		cfg = mustConfig()
 		code := newPairCode()
 		b, _ := json.Marshal(pairState{Code: code, Expires: time.Now().Add(pairTTL)})
-		if err := writeFileAtomic(pairStatePath(), b, 0o600); err != nil {
+		pl, err := waitLock(pairLockPath(), 10*time.Second) // the daemon may be checking a code right now
+		if err != nil {
+			return err
+		}
+		err = writeFileAtomic(pairStatePath(), b, 0o600)
+		pl.Unlock()
+		if err != nil {
 			return err
 		}
 		id, err := loadIdentity()
@@ -187,8 +190,14 @@ func cmdPair(args []string) error {
 		fmt.Printf("(this computer's id: %s)\n", id.fingerprint())
 		return nil
 	}
+	if len(args) == 1 && !strings.HasPrefix(args[0], "-") && isTerminal(os.Stdin) {
+		// typed at a prompt: the code stays out of shell history and `ps`
+		fmt.Print("pairing code: ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		args = append(args, strings.TrimSpace(line))
+	}
 	if len(args) != 2 {
-		return errors.New("usage: ttm pair --accept [--qr|--no-qr]   |   ttm pair PC|HOST[:PORT] CODE")
+		return errors.New("usage: ttm pair --accept [--qr|--no-qr]   |   ttm pair PC|HOST[:PORT] [CODE]")
 	}
 	target, code := args[0], args[1]
 	if len(normCode(code)) != 12 {
@@ -324,17 +333,48 @@ func cmdPeer(args []string) error {
 func cmdNet(args []string) error {
 	cfg := mustConfig()
 	if len(args) == 0 {
-		fmt.Printf("network: enabled=%v port=%d peers=%d\n", cfg.Net.Enabled, cfg.port(), len(cfg.Peers))
+		bind := cfg.Net.Bind
+		if bind == "" {
+			bind = "all addresses"
+		}
+		fmt.Printf("network: enabled=%v port=%d listening on %s, peers=%d\n", cfg.Net.Enabled, cfg.port(), bind, len(cfg.Peers))
 		return nil
 	}
 	switch args[0] {
 	case "on":
-		if len(args) == 3 && args[1] == "--port" {
-			p, err := strconv.Atoi(args[2])
-			if err != nil || p < 1 || p > 65535 {
-				return errors.New("bad port")
+		port, bind, setBind := 0, "", false
+		for i := 1; i < len(args); i++ {
+			a, val, hasVal := strings.Cut(args[i], "=")
+			if !hasVal && i+1 < len(args) && (a == "--port" || a == "--bind") {
+				i++
+				val, hasVal = args[i], true
 			}
-			if _, err := updateConfig(func(c *Config) error { c.Net.Port = p; return nil }); err != nil {
+			switch {
+			case a == "--port" && hasVal:
+				p, err := strconv.Atoi(val)
+				if err != nil || p < 1 || p > 65535 {
+					return fmt.Errorf("bad port %q", val)
+				}
+				port = p
+			case a == "--bind" && hasVal:
+				if val != "" && net.ParseIP(val) == nil {
+					return fmt.Errorf("--bind takes an IP address of this computer (or \"\" for all), not %q", val)
+				}
+				bind, setBind = val, true
+			default:
+				return fmt.Errorf("unknown option %q; usage: ttm net on [--port N] [--bind IP]", args[i])
+			}
+		}
+		if port != 0 || setBind {
+			if _, err := updateConfig(func(c *Config) error {
+				if port != 0 {
+					c.Net.Port = port
+				}
+				if setBind {
+					c.Net.Bind = bind
+				}
+				return nil
+			}); err != nil {
 				return err
 			}
 		}
@@ -346,7 +386,7 @@ func cmdNet(args []string) error {
 		fmt.Println("✓ network off: this computer no longer accepts remote commands")
 		return nil
 	}
-	return errors.New("usage: ttm net [on [--port N] | off]")
+	return errors.New("usage: ttm net [on [--port N] [--bind IP] | off]")
 }
 
 func enableNet(cfg *Config) error {
@@ -378,3 +418,31 @@ func enableNet(cfg *Config) error {
 }
 
 func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+
+func peerRow(cfg *Config, p *Peer, found []discovered) string {
+	ed, _ := base64.StdEncoding.DecodeString(p.PubKey)
+	ml, _ := base64.StdEncoding.DecodeString(p.MLDSAKey)
+	status, ver, addr, kex := "unreachable", "", "", ""
+	if _, _, err := p.keys(); err != nil {
+		status = "re-pair needed"
+	} else if len(p.Addrs) == 0 && peerAddrs(p, found) == nil {
+		status = "client only (app)"
+	} else if res, a, err := callPeer(cfg, p, found, "/v1/hello", struct{}{}, 4*time.Second); err == nil {
+		var h helloResp
+		json.Unmarshal(res.body, &h)
+		addr, kex = a, res.cs.CurveID.String()
+		if res.status == 200 {
+			status, ver = "online", h.Version
+		} else {
+			status = fmt.Sprintf("error (HTTP %d)", res.status)
+		}
+	} else if errors.Is(err, errNotPairedThere) || strings.Contains(err.Error(), errNotPairedThere.Error()) {
+		status = "unpaired on their side"
+	} else if strings.Contains(err.Error(), "post-quantum") || strings.Contains(err.Error(), "mismatch") {
+		status = "AUTH FAILED: " + err.Error()
+	}
+	if addr == "" && len(p.Addrs) > 0 {
+		addr = p.Addrs[0]
+	}
+	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, status, ver, addr, kex, fingerprint(ed, ml))
+}

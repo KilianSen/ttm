@@ -245,6 +245,20 @@ func (t *ptyTap) serve(conn io.ReadWriter, interactive bool, cols, rows int) {
 	}
 }
 
+// deadlineWriter: a viewer that stops reading (a phone that went away) must not
+// hold its slot forever, so every write has a deadline. Dead peers are also
+// found by TCP keepalive.
+type deadlineWriter struct {
+	io.ReadWriter
+	dc interface{ SetWriteDeadline(time.Time) error }
+	d  time.Duration
+}
+
+func (w deadlineWriter) Write(b []byte) (int, error) {
+	w.dc.SetWriteDeadline(time.Now().Add(w.d))
+	return w.ReadWriter.Write(b)
+}
+
 // ---- daemon side: registry + local socket + remote endpoint ----
 
 var taps sync.Map // host name → *ptyTap
@@ -315,18 +329,17 @@ func handleAttachConn(c net.Conn) {
 	}
 	fmt.Fprint(c, "OK\n")
 	log.Printf("attach: local client on %s (interactive=%v)", req.Name, req.Interactive)
-	t.serve(struct {
+	t.serve(deadlineWriter{struct {
 		io.Reader
 		io.Writer
-	}{br, c}, req.Interactive, req.Cols, req.Rows)
+	}{br, c}, c, 30 * time.Second}, req.Interactive, req.Cols, req.Rows)
 }
 
 // handleAttach: remote attach over the authenticated connection (mounted in startNet).
 func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail(r)
-		writeJSON(w, 403, map[string]string{"error": err.Error()})
+		ns.reject(w, r, err)
 		return
 	}
 	if !ns.sign(w, r) {
@@ -347,6 +360,10 @@ func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "cannot stream"})
 		return
 	}
+	if !ns.hasRoom(p.PubKey) {
+		writeJSON(w, 503, map[string]string{"error": "too many attached sessions on this computer, try again later"})
+		return
+	}
 	sig := w.Header().Get(sigHeader)
 	conn, brw, err := hj.Hijack()
 	if err != nil {
@@ -359,18 +376,19 @@ func (ns *netServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ns.untrackHijack(conn)
-	// unpaired between authPeer and trackHijack? (pruneUnpaired may have run in between)
-	if !ns.isPairedConn(r) {
+	// unpaired between authPeer and trackHijack? (pruneUnpaired may have run in
+	// between). Read the config fresh: the cache lags right after pairing.
+	if c, err := loadConfig(); err != nil || c.peerByKey(peerClassical(*r.TLS)) == nil {
 		return
 	}
 	conn.SetDeadline(time.Time{})
 	fmt.Fprintf(brw, "HTTP/1.1 200 OK\r\n%s: %s\r\nContent-Type: application/x-ttm-stream\r\n\r\n", sigHeader, sig)
 	brw.Flush()
 	log.Printf("net: %s attached to %s (interactive=%v)", p.Name, req.Name, req.Interactive)
-	t.serve(struct {
+	t.serve(deadlineWriter{struct {
 		io.Reader
 		io.Writer
-	}{brw.Reader, conn}, req.Interactive, req.Cols, req.Rows)
+	}{brw.Reader, conn}, conn, 30 * time.Second}, req.Interactive, req.Cols, req.Rows)
 	log.Printf("net: %s detached from %s", p.Name, req.Name)
 }
 
@@ -405,18 +423,20 @@ func cmdAttach(args []string, peer string) error {
 	var stream io.ReadWriter
 	var closer io.Closer
 	if peer == "" {
-		c, err := net.Dial("unix", attachSockPath())
+		c, err := net.DialTimeout("unix", attachSockPath(), 5*time.Second)
 		if err != nil {
-			return fmt.Errorf("cannot reach the ttm daemon: %v", err)
+			return fmt.Errorf("cannot reach the ttm daemon: %w", err)
 		}
+		c.SetDeadline(time.Now().Add(10 * time.Second)) // handshake only; a hung daemon can't hang us
 		b, _ := json.Marshal(req)
 		c.Write(append(b, '\n'))
 		br := bufio.NewReader(c)
 		line, err := br.ReadString('\n')
 		if err != nil {
 			c.Close()
-			return err
+			return fmt.Errorf("the ttm daemon did not answer: %w", err)
 		}
+		c.SetDeadline(time.Time{})
 		if strings.HasPrefix(line, "ERR ") {
 			c.Close()
 			return errors.New(strings.TrimSpace(line[4:]))
@@ -573,8 +593,7 @@ func streamPeer(cfg *Config, p *Peer, found []discovered, path string, in any) (
 		}
 		if err != nil {
 			lastErr = err
-			var hs *httpStatusError
-			if errors.As(err, &hs) || errors.Is(err, errNotPairedThere) {
+			if isAnswer(err) {
 				return nil, nil, fmt.Errorf("%s: %w", p.Name, err) // a real answer: other addresses won't differ
 			}
 			continue

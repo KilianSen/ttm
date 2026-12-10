@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -695,5 +696,99 @@ func TestDamagedIdentityNotReplaced(t *testing.T) {
 	os.WriteFile(identityPath(), b[:len(b)-200], 0o600) // truncated ML-DSA block
 	if _, err := loadIdentity(); err == nil {
 		t.Fatal("a truncated identity must not be regenerated silently")
+	}
+}
+
+// The control session may run only read-only commands without a prompt.
+func TestControlSessionAllowlistIsReadOnly(t *testing.T) {
+	tempHome(t)
+	bin := filepath.Join(t.TempDir(), "ttm")
+	if err := writeControlDir(bin); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(controlDir(), ".claude", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Permissions struct{ Allow []string }
+	}
+	if err := json.Unmarshal(b, &st); err != nil || len(st.Permissions.Allow) == 0 {
+		t.Fatalf("settings.json: %v %s", err, b)
+	}
+	readOnly := map[string]bool{"ls": true, "logs": true, "sessions": true, "peers": true, "doctor": true,
+		"version": true, "adopt --list": true, "update --check": true}
+	for _, rule := range st.Permissions.Allow {
+		inner, ok := strings.CutPrefix(rule, "Bash(")
+		inner, ok2 := strings.CutSuffix(inner, ":*)")
+		if !ok || !ok2 {
+			t.Fatalf("unexpected rule %q", rule)
+		}
+		var sub string
+		for _, prog := range []string{"ttm ", filepath.ToSlash(bin) + " "} {
+			if s, ok := strings.CutPrefix(inner, prog); ok {
+				sub = s
+			}
+		}
+		if !readOnly[sub] {
+			t.Errorf("rule %q auto-approves a command that isn't read-only", rule)
+		}
+	}
+}
+
+func TestTranscriptTitleFromTail(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	var b strings.Builder
+	b.WriteString(`{"type":"user","message":{"content":"first question"}}` + "\n")
+	b.WriteString(`{"type":"summary","summary":"early title"}` + "\n")
+	b.WriteString(`{"type":"assistant","message":{"content":"mentions \"summary\" and \"ai-title\""}}` + "\n")
+	for i := 0; i < 6000; i++ { // past the head scan
+		b.WriteString(`{"type":"assistant","message":{"content":"x"}}` + "\n")
+	}
+	b.WriteString(`{"type":"ai-title","aiTitle":"late title"}` + "\n")
+	os.WriteFile(p, []byte(b.String()), 0o600)
+	if got := transcriptTitle(p); got != "late title" {
+		t.Fatalf("title = %q, want the latest one from the tail", got)
+	}
+	os.WriteFile(p, []byte(`{"type":"user","message":{"content":[{"type":"text","text":"hello  there"}]}}`+"\n"), 0o600)
+	if got := transcriptTitle(p); got != "hello there" {
+		t.Fatalf("no title: want the first user message, got %q", got)
+	}
+}
+
+func TestAnsweredErrorsStopRetries(t *testing.T) {
+	if !isAnswer(fmt.Errorf("x: %w", answered(errNotPairedThere))) || !errors.Is(answered(errNotPairedThere), errNotPairedThere) {
+		t.Fatal("answered errors must be recognisable and unwrap")
+	}
+	if !isAnswer(&httpStatusError{Status: 503}) || isAnswer(errors.New("dial tcp: network is unreachable")) {
+		t.Fatal("isAnswer")
+	}
+}
+
+func TestAttachQuotaPerPeer(t *testing.T) {
+	ns := &netServer{hj: map[net.Conn]string{}}
+	for i := 0; i < maxAttachPerPeer; i++ {
+		c, d := net.Pipe()
+		t.Cleanup(func() { c.Close(); d.Close() })
+		if !ns.trackHijack(c, "phone") {
+			t.Fatal("under the per-peer quota")
+		}
+	}
+	if ns.hasRoom("phone") || !ns.hasRoom("laptop") {
+		t.Fatal("one peer may hold at most maxAttachPerPeer streams; others still get in")
+	}
+}
+
+func TestTrimServerLog(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.log")
+	f, _ := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	defer f.Close()
+	f.Write(bytes.Repeat([]byte("x"), maxLogBytes+10))
+	trimServerLog(p)
+	f.Write([]byte("after")) // the writer keeps its handle and continues at the start
+	b, _ := os.ReadFile(p)
+	old, _ := os.Stat(p + ".1")
+	if string(b) != "after" || old == nil || old.Size() != maxLogBytes+10 {
+		t.Fatalf("log not trimmed in place: %d bytes, .1=%v", len(b), old)
 	}
 }

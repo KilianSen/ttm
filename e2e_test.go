@@ -24,7 +24,11 @@ func TestE2EPeers(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	buildArgs := []string{"build", "-o", bin}
+	if raceEnabled { // `go test -race`: race-check the daemons too
+		buildArgs = append(buildArgs, "-race")
+	}
+	if out, err := exec.Command("go", append(buildArgs, ".")...).CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	type node struct{ home string }

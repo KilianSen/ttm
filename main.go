@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -54,7 +55,8 @@ Other computers (paired peer-to-peer, found via mDNS on the local network):
   ttm @all ls                every computer at once
   ttm unpair PC              revoke a computer
   ttm peer addr PC HOST[:PORT]  address for a peer outside this network (VPN)
-  ttm net [on|off]           accept remote commands (on after pairing)
+  ttm net [on [--port N] [--bind IP] | off]
+                             accept remote commands (on after pairing)
 
 Other:
   ttm update [--check]      update to the latest GitHub release (daemon also
@@ -81,11 +83,24 @@ func main() {
 		return
 	}
 	switch cmd {
+	case "_ctrlc": // internal (Windows): deliver Ctrl+C to another console
+		pid, _ := strconv.Atoi(strings.Join(args, ""))
+		if ctrlCHelper(pid) != nil {
+			os.Exit(1)
+		}
+		return
 	case "install":
 		err = cmdInstall(args)
 	case "uninstall":
-		unregisterService()
-		fmt.Println("autostart removed and daemon stopped; config kept in", configDir())
+		if len(args) > 0 {
+			if args[0] == "-h" || args[0] == "--help" {
+				fmt.Println("usage: ttm uninstall   removes autostart and stops the daemon (config and logs are kept)")
+				return
+			}
+			err = fmt.Errorf("ttm uninstall takes no arguments (got %q)", args[0])
+		} else if err = unregisterService(); err == nil {
+			fmt.Println("autostart removed and daemon stopped; config kept in", configDir())
+		}
 	case "daemon":
 		switch {
 		case len(args) == 1 && args[0] == "--detach":
@@ -211,6 +226,9 @@ func cmdInstall(args []string) error {
 		return fmt.Errorf("copy ttm to %s: %w", bin, err)
 	}
 	fmt.Println("✓ installed", bin)
+	if runtime.GOOS != "windows" && !onPath(filepath.Dir(bin)) {
+		fmt.Printf("  ! %s is not on your PATH: add it (e.g. in ~/.profile) to run `ttm` without the full path\n", filepath.Dir(bin))
+	}
 
 	unlock := lockConfigCmd() // released right after saving, not across service setup
 	defer unlock()
@@ -296,6 +314,17 @@ func cmdAdd(args []string) error {
 	if len(pos) != 1 {
 		return errors.New("usage: ttm add DIR [--name N] [--trust]")
 	}
+	switch *spawn {
+	case "", "same-dir", "worktree", "session":
+	default:
+		return fmt.Errorf("--spawn must be same-dir, worktree or session (not %q)", *spawn)
+	}
+	if *capacity < 0 || *capacity > 1000 {
+		return fmt.Errorf("--capacity must be between 1 and 1000")
+	}
+	if *terminal && (*spawn != "" || *capacity != 0) {
+		return errors.New("--spawn and --capacity apply to server hosts, not --terminal")
+	}
 	dir, err := absDir(pos[0])
 	if err != nil {
 		return err
@@ -311,11 +340,11 @@ func cmdAdd(args []string) error {
 		return fmt.Errorf("%q is a reserved name; pick another --name", n)
 	}
 	for _, h := range cfg.Hosts {
-		if h.Dir == dir && h.Mode == "server" && !*terminal {
+		if samePath(h.Dir, dir) && h.Mode == "server" && !*terminal {
 			return fmt.Errorf("%s is already hosted as %q", dir, h.Name)
 		}
 	}
-	if cfg.host(n) != nil {
+	if hostNameTaken(cfg, n) {
 		return fmt.Errorf("a host named %q already exists (use --name)", n)
 	}
 	if *trust {
@@ -676,7 +705,7 @@ func cmdResume(args []string) error {
 	if reservedName(n) {
 		return fmt.Errorf("%q is a reserved name (use --as)", n)
 	}
-	if cfg.host(n) != nil {
+	if hostNameTaken(cfg, n) {
 		return fmt.Errorf("host %q already exists (use --as)", n)
 	}
 	if trustedBy(dir) == "" {
@@ -745,4 +774,13 @@ func cmdDoctor() error {
 		}
 	}
 	return nil
+}
+
+func onPath(dir string) bool {
+	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
+		if filepath.Clean(p) == filepath.Clean(dir) {
+			return true
+		}
+	}
+	return false
 }

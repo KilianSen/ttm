@@ -54,13 +54,14 @@ type daemon struct {
 	self     string // path of our binary (an update replaces the file there)
 	net      *netServer
 	netRetry time.Time
+	lastTrim time.Time
 }
 
 // ensureNet starts/stops the peer listener to match the config.
 func (d *daemon) ensureNet() {
 	c := d.cfg
 	want := c != nil && c.Net.Enabled
-	if d.net != nil && (!want || d.net.port != c.port()) {
+	if d.net != nil && (!want || d.net.port != c.port() || d.net.bind != c.Net.Bind) {
 		log.Printf("net: stopping listener")
 		d.net.Close()
 		d.net = nil
@@ -84,7 +85,10 @@ func runDaemon() error {
 	os.MkdirAll(requestDir(), 0o700)
 	// Singleton: an OS lock held for the daemon's lifetime (released by the OS on
 	// crash, so no stale-pidfile or recycled-pid problems).
-	lock, err := waitLock(daemonLockPath(), 3*time.Second) // a CLI may be probing it for a moment
+	os.Chmod(stateDir(), 0o700) // older installs: keep sockets and state private
+	// A previous daemon may still be shutting down (service restart, launchd
+	// bootout/bootstrap): wait for it rather than exit and get throttled.
+	lock, err := waitLock(daemonLockPath(), 40*time.Second)
 	if errors.Is(err, errLocked) {
 		return fmt.Errorf("daemon already running (pid %d)", daemonPIDFile())
 	} else if err != nil {
@@ -92,6 +96,10 @@ func runDaemon() error {
 	}
 	d := &daemon{runners: map[string]*runner{}, failures: map[string]int{}, state: loadState(), self: selfPath(), lock: lock}
 	defer d.lock.Unlock()
+	// requests addressed to the previous daemon (e.g. the stop that `uninstall`
+	// sent while it was already shutting down) must not stop this one
+	os.Remove(filepath.Join(requestDir(), "_daemon.stop"))
+	os.Remove(filepath.Join(requestDir(), "_daemon.reexec"))
 	os.WriteFile(pidPath(), []byte(strconv.Itoa(os.Getpid())), 0o600)
 	defer removePidIfOurs()
 
@@ -262,6 +270,14 @@ func (d *daemon) reconcile() (action string) {
 	cfg := d.cfg
 	if cfg == nil {
 		return
+	}
+	if time.Since(d.lastTrim) > time.Minute {
+		d.lastTrim = time.Now()
+		for name, r := range d.runners {
+			if r.closer == nil { // server mode: writes its log file directly
+				trimServerLog(hostLog(name))
+			}
+		}
 	}
 	want := map[string]*Host{}
 	for _, h := range cfg.Hosts {
@@ -526,21 +542,29 @@ func (d *daemon) start(c *Config, h *Host) (*runner, error) {
 		return r, nil
 	}
 
+	// Server mode: the process outlives a daemon update (it gets adopted), so its
+	// output goes straight to a file, never through a pipe the daemon reads: that
+	// pipe would break (SIGPIPE/EPIPE) when the daemon exits. Size is capped by
+	// trimServerLogs from the daemon loop.
+	logw.Close()
+	lf, err := os.OpenFile(hostLog(h.Name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(claude, args...)
 	cmd.Dir = h.Dir
 	cmd.Env = childEnv(c)
-	cmd.Stdout, cmd.Stderr = logw, logw
-	cmd.WaitDelay = 5 * time.Second // a grandchild holding the pipes can't keep Wait from returning
+	cmd.Stdout, cmd.Stderr = lf, lf // *os.File: inherited directly, no copying goroutine
 	cmd.SysProcAttr = childSysProcAttr()
-	if err := cmd.Start(); err != nil {
-		logw.Close()
+	err = cmd.Start()
+	lf.Close() // the child has its own handle
+	if err != nil {
 		return nil, err
 	}
 	r.pid = cmd.Process.Pid
 	go func() {
 		err := cmd.Wait()
 		r.exitMsg = exitString(err)
-		logw.Close()
 		close(r.done)
 	}()
 	return r, nil
@@ -631,6 +655,29 @@ type cappedLog struct {
 	path   string
 	n      int64
 	closed bool
+}
+
+// trimServerLog caps a log that a server-mode process writes to directly
+// (O_APPEND): the content moves to .1 and the file is truncated in place, so the
+// writer simply continues at the start.
+func trimServerLog(path string) {
+	st, err := os.Stat(path)
+	if err != nil || st.Size() <= maxLogBytes {
+		return
+	}
+	in, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer in.Close()
+	out, err := os.OpenFile(path+".1", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil && cerr == nil {
+		os.Truncate(path, 0)
+	}
 }
 
 func openCappedLog(path string) (*cappedLog, error) {

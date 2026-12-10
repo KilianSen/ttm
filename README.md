@@ -78,7 +78,7 @@ Computers running TTM find each other on the local network via mDNS. Once paired
 
 ```sh
 ttm pair --accept                 # on computer A: one-time code + QR code for the iOS app
-ttm pair A 7KQ4-M2XD-9PRT         # on computer B (or `ttm pair 192.168.1.20 CODE`)
+ttm pair A 7KQ4-M2XD-9PRT         # on computer B (or `ttm pair 192.168.1.20 CODE`; leave out CODE to type it at a prompt)
 ttm peers                         # paired + discovered computers, online status
 ttm @A ls   /   ttm @all ls       # run commands on one or all computers
 ttm unpair A                      # revoke
@@ -88,21 +88,25 @@ ttm peer addr A 100.64.0.5        # computers on other networks, e.g. over Tails
 - **Security: hybrid post-quantum.**
   - *Encryption:* TLS 1.3 restricted to the hybrid **X25519 + ML-KEM-768** key exchange (SecP384r1 + ML-KEM-1024 also accepted). Classical-only handshakes are refused, so recorded traffic stays safe against a future quantum computer.
   - *Authentication, which needs both checks to pass:* each computer has an **ECDSA P-384** key, used for the TLS certificates and pinned at pairing (P-384 rather than Ed25519, because Apple's TLS can't use Ed25519), plus an **ML-DSA-65** key (FIPS 204). On every connection each side signs that connection's TLS exporter value with ML-DSA, and the other side verifies it against the pinned key. An attacker would have to break both. There is no CA and no shared secret.
-  - *Pairing:* the code is 60 bits, works once and expires after 10 minutes. Both sides prove they know it with an HMAC over all four public keys as seen on that connection, so a machine in the middle can't pair itself in. A wrong code uses the code up. HMAC with a secret code is not weakened by quantum computers.
+  - *Pairing:* the code is 60 bits, works once and expires after 10 minutes. Both sides prove they know it with an HMAC over all four public keys as seen on that connection, so a machine in the middle can't pair itself in. After 5 wrong guesses the code is used up. To a stranger, "wrong code", "used up" and "no code active" all look the same. HMAC with a secret code is not weakened by quantum computers.
   - *Protecting the first message:* on every connection, the first request is `/v1/auth`. The client sends its real request only after the server has proven its ML-DSA identity, so even someone who could break the classical keys and impersonate the server never sees a command.
   - The wire format is specified in [PROTOCOL.md](PROTOCOL.md) for other clients, such as the iOS companion.
   - Everything uses Go's standard library: `crypto/tls`, `crypto/mlkem` (inside TLS) and `crypto/mldsa`.
 - **What a paired computer can run:** ls, add, rm, start, stop, restart, logs (not `-f`), trust, sessions, resume, adopt, doctor, update, autoupdate and version, plus `attach` to terminal sessions. It cannot run install, uninstall, pair, unpair or net, and it cannot chain `@` commands. Every remote command and every attach is logged on the target computer (`ttm logs daemon`). Remote command output is capped at 1 MiB, with at most 4 running at once. Failed authentication attempts are rate limited, and no signature work happens until a peer is authenticated.
-- **Off by default.** Nothing listens until you pair or run `ttm net on`. It uses TCP port 47821 (`ttm net on --port N` to change it) plus mDNS on UDP 5353.
+- **Off by default.** Nothing listens until you pair or run `ttm net on`. It uses TCP port 47821 (`ttm net on --port N` to change it) plus mDNS on UDP 5353. By default it listens on all addresses; `ttm net on --bind 100.64.0.5` limits it to one (a LAN or Tailscale address, say), and the pairing QR code then offers only that address. This computer's keys live in `identity.pem` in the config folder: keep it private, and if it's lost, paired computers have to re-pair.
 - **Windows:** the first time TTM listens, Windows Firewall asks whether to allow it. Allow it on private networks, which needs admin once.
 
 ## Commands
 
 ```
-ttm ls                         status of every host
-ttm add DIR [--name N] [--trust] [--spawn worktree] [--permission-mode acceptEdits]
-ttm rm | start | stop | restart NAME|all
-ttm logs NAME|daemon [-n 40]
+ttm ls [--json]                status of every host
+ttm add DIR [--name N] [--trust] [--terminal] [--spawn same-dir|worktree|session]
+            [--capacity N] [--permission-mode acceptEdits]
+ttm rm NAME
+ttm start | stop | restart NAME|all
+ttm logs NAME|daemon [-n 40] [-f]
+ttm update [--check] [--force]
+ttm net [on [--port N] [--bind IP] | off]
 ttm trust DIR
 ttm sessions NAME|DIR          saved conversations for that folder
 ttm resume NAME [ID|latest] [--as NEW]

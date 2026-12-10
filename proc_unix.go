@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -22,14 +23,7 @@ func procAlive(pid int) bool {
 	if err := syscall.Kill(pid, 0); err != nil && err != syscall.EPERM {
 		return false
 	}
-	if runtime.GOOS == "linux" { // a zombie is dead for our purposes
-		if b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
-			if i := strings.LastIndexByte(string(b), ')'); i > 0 && i+2 < len(b) && b[i+2] == 'Z' {
-				return false
-			}
-		}
-	}
-	return true
+	return !isZombie(pid) // a zombie is dead for our purposes
 }
 
 func procLooksLikeClaude(pid int) bool {
@@ -68,7 +62,9 @@ func procStop(pid int, grace time.Duration) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	syscall.Kill(target, syscall.SIGKILL)
+	if procAlive(pid) { // gone already: its pid (group) may belong to someone else by now
+		syscall.Kill(target, syscall.SIGKILL)
+	}
 }
 
 func detachDaemon(exe string) error {
@@ -143,7 +139,11 @@ func procTerminate(pid int, grace time.Duration) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	syscall.Kill(target, syscall.SIGKILL)
+	if procAlive(pid) { // gone already: its pid (group) may belong to someone else by now
+		syscall.Kill(target, syscall.SIGKILL)
+	}
 }
 
 const sigHUP = syscall.SIGHUP
+
+func ctrlCHelper(pid int) error { return errors.New("windows only") }

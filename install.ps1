@@ -2,7 +2,10 @@
 # (to also trust a folder tree:  & ([scriptblock]::Create((irm <url>))) --trust C:\code )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads in PS 5.1 very slow
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+# TLS 1.2 (and 1.3 where .NET knows it) only: PowerShell 5.1 may still allow SSL3/TLS 1.0
+$proto = [Net.SecurityProtocolType]::Tls12
+try { $proto = $proto -bor [Net.SecurityProtocolType]'Tls13' } catch { }
+[Net.ServicePointManager]::SecurityProtocol = $proto
 $repo = if ($env:TTM_REPO) { $env:TTM_REPO } else { "KilianSen/ttm" }
 # a 32-bit PowerShell on 64-bit Windows reports x86; the real architecture is in PROCESSOR_ARCHITEW6432
 $procArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }

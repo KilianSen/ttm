@@ -92,8 +92,9 @@ type Peer struct {
 }
 
 type NetConfig struct {
-	Enabled bool `json:"enabled"`
-	Port    int  `json:"port,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Port    int    `json:"port,omitempty"`
+	Bind    string `json:"bind,omitempty"` // listen only on this address (e.g. a LAN or Tailscale IP); default: all
 }
 
 func (c *Config) port() int {
@@ -163,6 +164,8 @@ func p384Bytes(k *ecdsa.PublicKey) []byte {
 	}
 	return e.Bytes()
 }
+
+func pairLockPath() string { return filepath.Join(stateDir(), ".pairing.lock") }
 
 func identityPath() string { return filepath.Join(configDir(), "identity.pem") }
 
@@ -359,6 +362,7 @@ func pairMAC(code, role string, keys ...[]byte) []byte {
 
 type netServer struct {
 	port     int
+	bind     string
 	id       *identity
 	srv      *http.Server
 	mdns     *zeroconf.Server
@@ -368,6 +372,7 @@ type netServer struct {
 	hjMu     sync.Mutex
 	hj       map[net.Conn]string // hijacked attach streams -> peer key
 	hjClosed bool
+	exe      string                          // this binary, resolved once (it may be replaced on disk by an update)
 	paired   atomic.Pointer[map[string]bool] // P-384 keys (base64) of paired computers
 }
 
@@ -390,18 +395,42 @@ func (ns *netServer) isPairedConn(r *http.Request) bool {
 	return k != nil && (*m)[base64.StdEncoding.EncodeToString(k)]
 }
 
-const maxAttachStreams = 16
+const (
+	maxAttachStreams = 16
+	maxAttachPerPeer = 4
+)
 
 // trackHijack registers a live attach stream for peerKey. It returns false (and
 // the caller must drop the stream) once the server is closing or too many are open.
 func (ns *netServer) trackHijack(c net.Conn, peerKey string) bool {
 	ns.hjMu.Lock()
 	defer ns.hjMu.Unlock()
-	if ns.hjClosed || len(ns.hj) >= maxAttachStreams {
+	if !ns.roomLocked(peerKey) {
 		return false
 	}
 	ns.hj[c] = peerKey
 	return true
+}
+
+// hasRoom: could peerKey open another attach stream right now? Checked before
+// hijacking, so a full server can still answer with a normal HTTP 503.
+func (ns *netServer) hasRoom(peerKey string) bool {
+	ns.hjMu.Lock()
+	defer ns.hjMu.Unlock()
+	return ns.roomLocked(peerKey)
+}
+
+func (ns *netServer) roomLocked(peerKey string) bool {
+	if ns.hjClosed || len(ns.hj) >= maxAttachStreams {
+		return false
+	}
+	n := 0
+	for _, k := range ns.hj {
+		if k == peerKey {
+			n++
+		}
+	}
+	return n < maxAttachPerPeer // one computer (or a phone with dead connections) can't take every slot
 }
 
 func (ns *netServer) untrackHijack(c net.Conn) {
@@ -446,7 +475,7 @@ func startNet(cfg *Config) (*netServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	ns := &netServer{port: cfg.port(), id: id, execs: make(chan struct{}, 4), hj: map[net.Conn]string{}}
+	ns := &netServer{port: cfg.port(), id: id, execs: make(chan struct{}, 4), hj: map[net.Conn]string{}, exe: selfPath()}
 	ns.setPaired(cfg)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/exec", ns.pq(ns.handleExec))
@@ -454,16 +483,19 @@ func startNet(cfg *Config) (*netServer, error) {
 	mux.HandleFunc("/v1/hello", ns.pq(ns.handleHello))
 	mux.HandleFunc("/v1/auth", ns.pq(ns.handleAuth))
 	mux.HandleFunc("/v1/attach", ns.pq(ns.handleAttach))
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(ns.port))
+	ns.bind = cfg.Net.Bind
+	ln, err := net.Listen("tcp", net.JoinHostPort(ns.bind, strconv.Itoa(ns.port)))
 	if err != nil {
 		return nil, err
 	}
 	ns.srv = &http.Server{Handler: mux, TLSConfig: serverTLS(cert),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
-		ErrorLog: log.New(io.Discard, "", 0), // TLS handshake noise from scanners
+		WriteTimeout: remoteTimeout + time.Minute, // longer than any /v1/exec; attach streams clear it after hijacking
+		ErrorLog:     log.New(io.Discard, "", 0),  // TLS handshake noise from scanners
 		// HTTP/1.1 only (PROTOCOL.md): /v1/attach hijacks the connection, which h2 can't.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
+	ln = &limitListener{Listener: ln, sem: make(chan struct{}, maxConns)} // bounds handshake CPU and goroutines
 	go func() {
 		if err := ns.srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("net: %v", err)
@@ -499,16 +531,19 @@ func (ns *netServer) Close() {
 // that fail authentication are rate limited (they cost us a little CPU each).
 func (ns *netServer) pq(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !ns.unauth.allow(remoteIP(r)) && !ns.isPairedConn(r) {
+			writeJSON(w, 429, map[string]string{"error": "too many failed requests, try again shortly"})
+			return
+		}
 		if r.TLS == nil || !isPQ(r.TLS.CurveID) {
-			http.Error(w, "post-quantum key exchange required", 426)
+			ns.unauth.fail(r)
+			writeJSON(w, 426, map[string]string{"error": "post-quantum key exchange required"})
 			return
 		}
 		if r.Method != http.MethodPost {
-			http.Error(w, "POST only", 405)
-			return
-		}
-		if !ns.unauth.allow(remoteIP(r)) && !ns.isPairedConn(r) {
-			http.Error(w, "too many failed requests, try again shortly", 429)
+			ns.unauth.fail(r)
+			w.Header().Set("Allow", "POST")
+			writeJSON(w, 405, map[string]string{"error": "POST only"})
 			return
 		}
 		h(w, r)
@@ -582,7 +617,8 @@ func (l *failLimiter) fail(r *http.Request) {
 func authPeer(r *http.Request) (*Config, *Peer, error) {
 	cfg, err := loadConfig() // read fresh: pairing/unpairing apply immediately
 	if err != nil {
-		return nil, nil, err
+		log.Printf("net: reading config: %v", err)
+		return nil, nil, errServerSide
 	}
 	p := cfg.peerByKey(peerClassical(*r.TLS))
 	if p == nil {
@@ -600,6 +636,21 @@ func authPeer(r *http.Request) (*Config, *Peer, error) {
 
 var errNotPaired = errors.New("not paired with this computer")
 
+// errServerSide: our own problem (unreadable config), not the client's.
+var errServerSide = errors.New("internal error")
+
+// reject answers a request that failed authPeer: 403 for the client's fault
+// (counted by the rate limiter), 500 for ours (not counted, and not mistaken by
+// the client for "not paired").
+func (ns *netServer) reject(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errServerSide) {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	ns.unauth.fail(r)
+	writeJSON(w, 403, map[string]string{"error": err.Error()})
+}
+
 // errWrongPairCode is also the answer when no code is active (no oracle).
 const errWrongPairCode = "wrong or expired pairing code (run `ttm pair --accept` on that computer for a new one)"
 
@@ -609,21 +660,54 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// limitListener caps concurrent connections (TLS handshakes with PQ key
+// exchange cost CPU; strangers can open many).
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+const maxConns = 64
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	c.once.Do(c.release)
+	return c.Conn.Close()
+}
+
+// protocolVersion: the wire protocol in PROTOCOL.md (2: P-384 + ML-DSA, /v1/auth).
+const protocolVersion = 2
+
 type helloResp struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	Error   string `json:"error,omitempty"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Protocol int    `json:"protocol,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 func (ns *netServer) handleHello(w http.ResponseWriter, r *http.Request) {
 	cfg, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail(r)
-		writeJSON(w, 403, helloResp{Error: err.Error()})
+		ns.reject(w, r, err)
 		return
 	}
 	if ns.sign(w, r) {
-		writeJSON(w, 200, helloResp{Name: cfg.Prefix, Version: version})
+		writeJSON(w, 200, helloResp{Name: cfg.Prefix, Version: version, Protocol: protocolVersion})
 	}
 }
 
@@ -634,8 +718,7 @@ func (ns *netServer) handleHello(w http.ResponseWriter, r *http.Request) {
 func (ns *netServer) handleAuth(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail(r)
-		writeJSON(w, 403, map[string]string{"error": err.Error()})
+		ns.reject(w, r, err)
 		return
 	}
 	if ns.sign(w, r) {
@@ -655,9 +738,8 @@ type execResp struct {
 func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	_, p, err := authPeer(r)
 	if p == nil {
-		ns.unauth.fail(r)
 		log.Printf("net: refused exec from %s: %v", r.RemoteAddr, err)
-		writeJSON(w, 403, execResp{Error: err.Error(), Code: 1})
+		ns.reject(w, r, err)
 		return
 	}
 	if !ns.sign(w, r) {
@@ -682,7 +764,7 @@ func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	log.Printf("net: %s runs: ttm %q", p.Name, req.Args)
 	ctx, cancel := context.WithTimeout(r.Context(), remoteTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, selfPath(), req.Args...)
+	cmd := exec.CommandContext(ctx, ns.exe, req.Args...)
 	cmd.Env = append(os.Environ(), "TTM_REMOTE_FROM="+p.Name)
 	if h, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = h // relative paths and ~ resolve against the target's home
@@ -695,14 +777,17 @@ func (ns *netServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	if buf.over {
 		out = append(out, "\n[ttm: output truncated at 1 MiB]\n"...)
 	}
-	code := 0
+	code, msg := 0, ""
 	if err != nil {
 		code = 1
-		if ee, ok := err.(*exec.ExitError); ok {
+		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() >= 0 {
 			code = ee.ExitCode()
 		}
 	}
-	writeJSON(w, 200, execResp{Output: string(out), Code: code})
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		code, msg = 124, fmt.Sprintf("timed out after %v", remoteTimeout) // like timeout(1)
+	}
+	writeJSON(w, 200, execResp{Output: string(out), Code: code, Error: msg})
 }
 
 // cappedBuf keeps at most 1 MiB of a remote command's output.
@@ -736,6 +821,13 @@ type pairResp struct {
 func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
+	// also against `ttm pair --accept` writing a new code (another process)
+	pl, err := waitLock(pairLockPath(), 5*time.Second)
+	if err != nil {
+		writeJSON(w, 500, pairResp{Error: "internal error"})
+		return
+	}
+	defer pl.Unlock()
 	var ps pairState
 	if b, err := os.ReadFile(pairStatePath()); err == nil {
 		json.Unmarshal(b, &ps)
@@ -770,7 +862,7 @@ func (ns *netServer) handlePair(w http.ResponseWriter, r *http.Request) {
 		if ps.Attempts >= maxPairAttempts {
 			os.Remove(pairStatePath())
 			log.Printf("net: pairing attempt from %s with wrong code; code used up", r.RemoteAddr)
-			writeJSON(w, 403, pairResp{Error: "wrong pairing code (the code is now used up; create a new one)"})
+			writeJSON(w, 403, pairResp{Error: errWrongPairCode}) // same answer as always: no oracle
 			return
 		}
 		b, _ := json.Marshal(ps)
@@ -876,11 +968,13 @@ func (pc peerCall) authRoundTrip(conn *tls.Conn, br *bufio.Reader, cs tls.Connec
 	resp.Body.Close()
 	switch {
 	case resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "":
-		return errNotPairedThere
+		return answered(errNotPairedThere)
 	case resp.StatusCode == 429 && resp.Header.Get(sigHeader) == "":
-		return errors.New("the other computer is rate limiting requests from this address; try again shortly")
+		return answered(errors.New("the other computer is rate limiting requests from this address; try again shortly"))
 	case resp.StatusCode == 404:
-		return errors.New("the other computer runs an older TTM (before v0.8): update it, then re-pair")
+		return answered(errors.New("the other computer runs an older TTM (before v0.8): update it, then re-pair"))
+	case resp.StatusCode == 500:
+		return answered(errors.New("the other computer had an internal error (see its `ttm logs daemon`)"))
 	case resp.StatusCode != 200:
 		return fmt.Errorf("authentication failed: HTTP %d", resp.StatusCode)
 	}
@@ -925,7 +1019,11 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 			return nil
 		},
 	}
-	d := &net.Dialer{Timeout: 5 * time.Second}
+	dialTimeout := 5 * time.Second
+	if pc.timeout > 0 {
+		dialTimeout = min(dialTimeout, pc.timeout)
+	}
+	d := &net.Dialer{Timeout: dialTimeout}
 	conn, err := tls.DialWithDialer(d, "tcp", pc.addr, tc)
 	if err != nil {
 		return nil, nil, nil, cs, err
@@ -972,10 +1070,10 @@ func (pc peerCall) open(path string, in any) (*tls.Conn, *http.Response, *bufio.
 	}
 	if pc.serverML != nil {
 		if resp.StatusCode == 403 && resp.Header.Get(sigHeader) == "" {
-			return fail(errNotPairedThere)
+			return fail(answered(errNotPairedThere))
 		}
 		if resp.StatusCode == 429 && resp.Header.Get(sigHeader) == "" { // signed 429 = busy, verified below
-			return fail(errors.New("the other computer is rate limiting requests from this address; try again shortly"))
+			return fail(answered(errors.New("the other computer is rate limiting requests from this address; try again shortly")))
 		}
 		if err := verifyConn(pc.serverML, "server", cs, resp.Header.Get(sigHeader)); err != nil {
 			return fail(fmt.Errorf("server failed post-quantum authentication: %w", err))
@@ -1016,6 +1114,22 @@ func (pc peerCall) stream(path string, in any) (net.Conn, *bufio.Reader, error) 
 	}
 	conn.SetDeadline(time.Time{})
 	return conn, br, nil
+}
+
+// answeredError: the computer at that address gave a definitive answer (not
+// paired, rate limited, too old...). Trying its other addresses would only
+// replace that answer with a timeout.
+type answeredError struct{ err error }
+
+func (e *answeredError) Error() string { return e.err.Error() }
+func (e *answeredError) Unwrap() error { return e.err }
+
+func answered(err error) error { return &answeredError{err} }
+
+func isAnswer(err error) bool {
+	var a *answeredError
+	var h *httpStatusError
+	return errors.As(err, &a) || errors.As(err, &h)
 }
 
 // httpStatusError: the (authenticated) other computer answered, but not with
@@ -1143,6 +1257,9 @@ func callPeer(cfg *Config, p *Peer, found []discovered, path string, in any, tim
 	for _, a := range peerAddrs(p, found) {
 		res, err := peerCall{id: id, name: cfg.Prefix, addr: a, wantCl: cl, serverML: ml, timeout: timeout}.do(path, in)
 		if err != nil {
+			if isAnswer(err) {
+				return nil, "", fmt.Errorf("%s: %w", p.Name, err) // it answered: other addresses won't differ
+			}
 			lastErr = err
 			continue
 		}

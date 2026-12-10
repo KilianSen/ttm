@@ -49,7 +49,7 @@ func checkGitHubURL(u *url.URL) error {
 	return nil
 }
 
-var repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+var repoRe = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$`) // no "." / ".." parts
 
 func (c *Config) repo() string {
 	if c != nil && c.UpdateRepo != "" && repoRe.MatchString(c.UpdateRepo) {
@@ -239,6 +239,7 @@ func selfPath() string {
 	if err != nil {
 		return ""
 	}
+	p = strings.TrimSuffix(p, " (deleted)") // Linux, after the binary was replaced on disk
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		p = r
 	}

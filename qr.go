@@ -23,7 +23,11 @@ func pairLink(cfg *Config, id *identity, code string) string {
 	q.Set("v", "1")
 	q.Set("name", cfg.Prefix)
 	q.Set("code", code)
-	if addrs := localAddrs(cfg.port()); len(addrs) > 0 {
+	addrs := localAddrs(cfg.port())
+	if ip := net.ParseIP(cfg.Net.Bind); ip != nil && !ip.IsUnspecified() {
+		addrs = []string{net.JoinHostPort(cfg.Net.Bind, strconv.Itoa(cfg.port()))} // listening only there
+	}
+	if len(addrs) > 0 {
 		q.Set("addr", strings.Join(addrs, ","))
 	}
 	q.Set("kc", base64.RawURLEncoding.EncodeToString(kc[:]))

@@ -184,7 +184,11 @@ func registerLaunchd(bin string, env map[string]string) (string, error) {
 	}
 	domain := "gui/" + strconv.Itoa(os.Getuid())
 	exec.Command("launchctl", "bootout", domain+"/"+serviceLabel).Run()
-	time.Sleep(time.Second)
+	// bootout sends SIGTERM; stopping the hosts can take a while: let the old
+	// daemon release its lock before launchd starts the new one
+	if err := waitDaemonGone(45 * time.Second); err != nil {
+		return "", err
+	}
 	if out, err := exec.Command("launchctl", "bootstrap", domain, launchdPlist()).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
 	}
@@ -210,7 +214,7 @@ func registerWindows(bin string) (string, error) {
 	return "starts at sign-in (HKCU Run entry \"TTM\"); for unattended reboots enable automatic sign-in", nil
 }
 
-func unregisterService() {
+func unregisterService() error {
 	switch runtime.GOOS {
 	case "linux":
 		exec.Command("systemctl", "--user", "disable", "--now", "ttm.service").Run()
@@ -234,23 +238,36 @@ func unregisterService() {
 	case "windows":
 		removeRunEntry()
 	}
-	stopDaemonAndWait()
+	return stopDaemonAndWait()
 }
 
 // stopDaemonAndWait asks a running daemon to shut down (it stops its sessions gracefully).
-func stopDaemonAndWait() {
+func stopDaemonAndWait() error {
 	if daemonPID() == 0 {
-		return
+		return nil
 	}
 	os.MkdirAll(requestDir(), 0o700)
-	os.WriteFile(filepath.Join(requestDir(), "_daemon.stop"), nil, 0o600)
-	for i := 0; i < 60 && daemonPID() != 0; i++ {
-		time.Sleep(time.Second)
+	stopFile := filepath.Join(requestDir(), "_daemon.stop")
+	if err := os.WriteFile(stopFile, nil, 0o600); err != nil {
+		return err
 	}
+	defer os.Remove(stopFile) // never leave it for the next daemon
+	return waitDaemonGone(60 * time.Second)
+}
+
+func waitDaemonGone(limit time.Duration) error {
+	for deadline := time.Now().Add(limit); daemonPID() != 0; time.Sleep(250 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the ttm daemon (pid %d) did not stop within %v", daemonPIDFile(), limit)
+		}
+	}
+	return nil
 }
 
 func restartDetached(bin string) error {
-	stopDaemonAndWait()
+	if err := stopDaemonAndWait(); err != nil {
+		return err
+	}
 	return detachDaemon(bin)
 }
 

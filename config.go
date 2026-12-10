@@ -83,7 +83,10 @@ func saveConfig(c *Config) error {
 		}
 		return c.Hosts[i].Name < c.Hosts[j].Name
 	})
-	b, _ := json.MarshalIndent(c, "", "  ")
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding config: %w", err)
+	}
 	return writeFileAtomic(configPath(), b, 0o600)
 }
 
@@ -116,8 +119,8 @@ func sanitizeName(s string) string {
 // reservedName: names with a meaning of their own on the command line or on disk.
 func reservedName(n string) bool {
 	switch strings.ToLower(n) {
-	case "ttm", "daemon", "all", "_daemon", "launchd", "project":
-		return n != "project" // "project" is only the fallback, still allowed
+	case "ttm", "daemon", "all", "_daemon", "launchd":
+		return true
 	}
 	return strings.HasPrefix(n, "_")
 }

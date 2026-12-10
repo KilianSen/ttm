@@ -20,6 +20,12 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
+      - name: gofmt, govulncheck, shellcheck
+        if: runner.os == 'Linux'
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; echo "run gofmt"; exit 1; }
+          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+          shellcheck install.sh
       - name: test (race detector on Linux/macOS)
         if: runner.os != 'Windows'
         run: go test -race -count=1 ./...
@@ -52,6 +58,8 @@ jobs:
           done
           cp install.sh install.ps1 dist/
           # the signed file names its version, so an old signed release can't pose as a new one
+          # smoke test: the linux build runs and reports the tagged version
+          test "$(dist/ttm-linux-amd64 version | awk '{print $2}')" = "$V"
           (cd dist && { echo "# version $V"; sha256sum ttm-*; } > SHA256SUMS)
       - name: Sign SHA256SUMS (ed25519 + ML-DSA-65)
         env:
